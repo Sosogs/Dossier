@@ -1,8 +1,14 @@
 name: Refresh government actions
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    # Every 6 hours, at 17 minutes past. GitHub drops scheduled runs when it is
+    # busy, and the top of the hour is its busiest moment, so we avoid minute 0.
+    - cron: "17 */6 * * *"
   workflow_dispatch:
+# Never let two runs (refresh or backfill) write the record at the same time.
+concurrency:
+  group: dossier-data
+  cancel-in-progress: false
 jobs:
   ingest:
     runs-on: ubuntu-latest
@@ -17,10 +23,22 @@ jobs:
       - run: node ingest.mjs
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Runs even when the health check turns the run red, so a run's work
+      # (and the AI summaries already paid for) is never thrown away. The run
+      # still shows red, so the email alert still goes out.
       - name: Commit refreshed data
+        if: ${{ !cancelled() }}
         run: |
+          node -e "for (const f of ['data.json','recent.json']) JSON.parse(require('fs').readFileSync(f,'utf8'))"
           git config user.name "dossier-bot"
           git config user.email "dossier-bot@users.noreply.github.com"
           git add data.json recent.json
           git diff --staged --quiet || git commit -m "data: refresh $(date -u +%FT%TZ)"
-          git push
+          for attempt in 1 2 3; do
+            if git push; then exit 0; fi
+            echo "Push failed (attempt $attempt of 3), retrying in 30 seconds"
+            sleep 30
+            git pull --rebase origin main
+          done
+          echo "Push failed 3 times"
+          exit 1
