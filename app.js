@@ -111,7 +111,7 @@ const $ = s => document.querySelector(s);
 const grid = () => $("#grid"), countEl = () => $("#count");
 function esc(s){ return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[m])); }
 function safeUrl(u){ const s=String(u||"").trim(); return /^https?:\/\//i.test(s) ? s : "#"; }
-function fmtDate(d){ try{ return new Date(d+"T12:00:00").toLocaleDateString(LANG==="fr"?"fr-CA":"en-CA",{month:"short",day:"numeric"}); }catch(e){ return d; } }
+function fmtDate(d){ try{ return new Date(d+"T12:00:00").toLocaleDateString(LANG==="fr"?"fr-CA":"en-CA",{year:"numeric",month:"short",day:"numeric"}); }catch(e){ return d; } }
 
 function buildChips(){
   const t = T[LANG];
@@ -142,7 +142,7 @@ function card(m){
   const body = m.kind==="news" ? `<p class="excerpt">${esc(m.excerpt)}</p>` : `<p>${esc(m.sum)}</p>`;
   const badge = m.kind==="news" ? `<span class="badge news">${esc(t.badgeNews)}</span>` : `<span class="badge official">${esc(t.badgeOfficial)}</span>`;
   return `<article class="card">
-    <div class="rec"><span class="type">${esc(typeLabel(m.type))}</span><span class="sep">·</span><span>${fmtDate(m.date)}</span></div>
+    <div class="rec"><span class="type">${esc(typeLabel(m.type))}</span><span class="sep">·</span><span>${fmtDate(m.date)}</span>${m.ref ? `<span class="sep">·</span><span class="ref">${esc(m.ref)}</span>` : ""}</div>
     <span class="cat" style="color:${c};background:hsla(${CAT_HUE[m.cat] ?? 230} 72% 64% / .12)"><span class="cd" style="background:${c}"></span>${esc(catLabel(m.cat))}</span>
     <h3>${esc(m.title)}</h3>
     ${body}
@@ -159,7 +159,7 @@ function render(){
     if(activeType!=="All" && m.type!==activeType) return false;
     if(officialOnly && m.kind!=="official") return false;
     if(q){
-      const hay = (m.title+" "+(m.sum||"")+" "+(m.excerpt||"")+" "+m.src+" "+catLabel(m.cat)).toLowerCase();
+      const hay = (m.title+" "+(m.sum||"")+" "+(m.excerpt||"")+" "+m.src+" "+(m.ref||"")+" "+catLabel(m.cat)+" "+typeLabel(m.type)).toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;

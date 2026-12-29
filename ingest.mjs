@@ -274,6 +274,289 @@ async function loadCustom() {
 }
 
 /* ----------------------------------------------------------------------------
+ * 7b. THE FORMAL RECORD — Parliament (government bills, House votes) and the
+ *     Canada Gazette, Part II (regulations and orders). These come from the
+ *     official structured records, not press releases, so each entry's type is
+ *     known for certain and is never re-guessed by the AI.
+ * --------------------------------------------------------------------------*/
+const MANDATE_START = "2025-03-14";
+// Parliamentary sessions to read. After a prorogation a new session starts
+// (e.g. "45-2"): add it here. The health check emails you when the listed
+// session has ended, so this can't be missed.
+const PARL_SESSIONS = ["45-1"];
+const GAZETTE_RECENT_DAYS = 45;      // regular runs re-check Gazette issues from the last 45 days
+const FORMAL_WARNINGS = [];          // surfaced by the health check
+const UA = "Mozilla/5.0 (compatible; DossierBot/1.0; +https://thedossier.ca)";
+
+async function getText(url, accept = "*/*") {
+  const res = await fetch(url, { headers: { "User-Agent": UA, Accept: accept }, redirect: "follow", signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+async function mapLimit(list, limit, fn) {
+  const out = new Array(list.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, async () => {
+    while (i < list.length) { const k = i++; out[k] = await fn(list[k], k); }
+  }));
+  return out;
+}
+const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“",
+  mdash: "—", ndash: "–", hellip: "…", laquo: "«", raquo: "»", shy: "", eacute: "é", egrave: "è", ecirc: "ê", euml: "ë",
+  agrave: "à", acirc: "â", ccedil: "ç", icirc: "î", iuml: "ï", ocirc: "ô", ugrave: "ù", ucirc: "û", Eacute: "É", Egrave: "È",
+  Ecirc: "Ê", Agrave: "À", Acirc: "Â", Ccedil: "Ç", Icirc: "Î", Ocirc: "Ô" };
+function decodeEntities(s) {
+  const cp = (n) => { try { return String.fromCodePoint(n); } catch { return ""; } };
+  return String(s || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => cp(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => cp(+d))
+    .replace(/&([a-z]+);/gi, (m, n) => (n in ENT ? ENT[n] : m));
+}
+const htmlToText = (h) => decodeEntities(String(h || "")
+  .replace(/<(script|style|noscript)\b[\s\S]*?<\/\1>/gi, " ")
+  .replace(/<br\s*\/?>|<\/(p|li|div|h\d|tr|td|th|dt|dd)>/gi, "\n")
+  .replace(/<[^>]+>/g, " "))
+  .replace(/[ \t ]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
+const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
+const isoDay = (v) => { const m = String(v || "").match(/^(\d{4}-\d{2}-\d{2})/); return m && m[1] >= "2000-01-02" ? m[1] : null; };
+const clip = (s, n) => { s = oneLine(s); return s.length > n ? s.slice(0, n).replace(/\s+\S*$/, "") + "…" : s; };
+const longDate = (d, lang) => new Date(d + "T12:00:00Z").toLocaleDateString(lang === "fr" ? "fr-CA" : "en-CA", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+
+/* ---- Parliament: House of Commons recorded votes ----
+ * Votes are NOT shown as feed entries: a vote is a decision of the House, not
+ * an action of the government. They are kept quietly in votes.json (for the
+ * Dossier 2.0 big-picture view) and used to add the tally to bill milestones. */
+const VOTES_FILE = "votes.json";
+function parseVotesXml(xml) {
+  const tag = (blk, t) => decodeEntities(((blk.match(new RegExp(`<${t}>([\\s\\S]*?)</${t}>`)) || [])[1] || "").trim());
+  return [...String(xml).matchAll(/<Vote>([\s\S]*?)<\/Vote>/g)].map((m) => {
+    const b = m[1];
+    return {
+      parl: tag(b, "ParliamentNumber"), sess: tag(b, "SessionNumber"), date: isoDay(tag(b, "DecisionEventDateTime")),
+      num: tag(b, "DecisionDivisionNumber"), subject: oneLine(tag(b, "DecisionDivisionSubject")), result: tag(b, "DecisionResultName"),
+      yeas: tag(b, "DecisionDivisionNumberOfYeas"), nays: tag(b, "DecisionDivisionNumberOfNays"), paired: tag(b, "DecisionDivisionNumberOfPaired"),
+      docType: tag(b, "DecisionDivisionDocumentTypeName"), bill: tag(b, "BillNumberCode")
+    };
+  });
+}
+async function collectVotes() {
+  const byKey = new Map();
+  for (const s of PARL_SESSIONS) {
+    for (const lang of ["en", "fr"]) {
+      for (const v of parseVotesXml(await getText(`https://www.ourcommons.ca/Members/${lang}/votes/xml?parlSession=${s}`, "application/xml"))) {
+        if (!v.num || !v.date) continue;
+        const key = `${v.parl}-${v.sess}-${v.num}`;
+        const rec = byKey.get(key) || { session: `${v.parl}-${v.sess}`, num: +v.num, date: v.date, bill: v.bill || null,
+          yeas: +v.yeas || 0, nays: +v.nays || 0, paired: +v.paired || 0 };
+        if (lang === "en") Object.assign(rec, { subjectEn: v.subject, resultEn: v.result, typeEn: v.docType });
+        else Object.assign(rec, { subjectFr: v.subject, resultFr: v.result, typeFr: v.docType });
+        byKey.set(key, rec);
+      }
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.num - a.num);
+}
+const votePassed = (v) => /agreed|adopt/i.test(v.resultEn || v.resultFr || "");
+const voteFailed = (v) => /negativ|rejet|défait/i.test(v.resultEn || v.resultFr || "");
+// The recorded vote behind a bill milestone, if there was one (many bills pass on a voice vote).
+function tallyFor(votes, bill, date, kind) {
+  const same = votes.filter((v) => v.bill && v.bill.toUpperCase() === bill.toUpperCase() && v.date === date);
+  if (kind === "house") return same.find((v) => votePassed(v) && /\b3rd reading|third reading/i.test(v.subjectEn || "")) || null;
+  if (kind === "defeated") return same.find((v) => voteFailed(v)) || null;
+  return null;
+}
+
+/* ---- Parliament: government bills (LEGISinfo) ---- */
+const BILL_EVENTS = {
+  introduced: {
+    en: (n, t) => `Bill ${n} introduced: ${t}`,                         enLine: "was introduced in Parliament (first reading)",
+    fr: (n, t) => `Dépôt du projet de loi ${n} : ${t}`,                 frLine: "a été déposé au Parlement (première lecture)" },
+  house: {
+    en: (n, t, v) => `Bill ${n} passes the House of Commons${v ? ` (${v.yeas}–${v.nays})` : ""}: ${t}`, enLine: "passed third reading in the House of Commons",
+    fr: (n, t, v) => `La Chambre des communes adopte le projet de loi ${n}${v ? ` (${v.yeas} contre ${v.nays})` : ""} : ${t}`, frLine: "a été adopté en troisième lecture par la Chambre des communes" },
+  senate: {
+    en: (n, t) => `Bill ${n} passes the Senate: ${t}`,                  enLine: "passed third reading in the Senate",
+    fr: (n, t) => `Le Sénat adopte le projet de loi ${n} : ${t}`,       frLine: "a été adopté en troisième lecture par le Sénat" },
+  assent: {
+    en: (n, t) => `Bill ${n} receives Royal Assent and becomes law: ${t}`, enLine: "received Royal Assent and became law",
+    fr: (n, t) => `Le projet de loi ${n} reçoit la sanction royale et devient loi : ${t}`, frLine: "a reçu la sanction royale et est devenu loi" },
+  defeated: {
+    en: (n, t, v) => `Bill ${n} defeated${v ? ` (${v.yeas}–${v.nays})` : ""}: ${t}`, enLine: "was defeated",
+    fr: (n, t, v) => `Le projet de loi ${n} est rejeté${v ? ` (${v.yeas} contre ${v.nays})` : ""} : ${t}`, frLine: "a été rejeté" },
+  withdrawn: {
+    en: (n, t) => `Bill ${n} withdrawn: ${t}`,                          enLine: "was withdrawn",
+    fr: (n, t) => `Le projet de loi ${n} est retiré : ${t}`,            frLine: "a été retiré" }
+};
+
+async function pullBills(seen, votes = []) {
+  const byId = new Map();
+  for (const s of PARL_SESSIONS) {
+    const list = JSON.parse(await getText(`https://www.parl.ca/legisinfo/en/bills/json?parlsession=${s}`, "application/json"));
+    for (const b of Array.isArray(list) ? list : []) byId.set(b.Id, b);
+  }
+  const bills = [...byId.values()];
+  if (bills.length && bills.every((b) => b.IsSessionOngoing === false)) {
+    FORMAL_WARNINGS.push(`Parliament session ${PARL_SESSIONS.join(", ")} has ended — add the new session to PARL_SESSIONS in ingest.mjs`);
+  }
+  const out = []; let gov = 0, ended = 0;
+  for (const b of bills) {
+    if (!b.IsGovernmentBill || b.IsProForma) continue;
+    gov++;
+    const n = b.NumberCode;
+    const sess = `${b.ParliamentNumber}-${b.SessionNumber}`;
+    const status = oneLine(b.StatusNameEn);
+    const lastDate = isoDay(b.LatestBillEventDateTime) || isoDay(b.LatestCompletedBillStageDateTime);
+    const endKey = /defeat/i.test(status) ? "defeated" : /withdr/i.test(status) ? "withdrawn" : null;
+    if (endKey) ended++;
+    const events = [
+      ["introduced", b.IsSenateBill ? b.PassedSenateFirstReadingDateTime : b.PassedHouseFirstReadingDateTime],
+      ["house", b.PassedHouseThirdReadingDateTime],
+      ["senate", b.PassedSenateThirdReadingDateTime],
+      ["assent", b.ReceivedRoyalAssentDateTime],
+      ...(endKey ? [[endKey, lastDate]] : [])
+    ].map(([k, v]) => [k, isoDay(v)]).filter(([, d]) => d && d >= MANDATE_START);
+    for (const lang of ["en", "fr"]) {
+      const L = lang === "fr" ? "Fr" : "En";
+      const title = clip(oneLine(b[`ShortTitle${L}`]) || oneLine(b[`LongTitle${L}`]), 180);
+      const longT = oneLine(b[`LongTitle${L}`]);
+      const summary = oneLine(htmlToText(b[`ShortLegislativeSummary${L}`] || ""));
+      const sponsor = [oneLine(b.SponsorPersonName), oneLine(b[`SponsorAffiliationTitle${L}`])].filter(Boolean).join(", ");
+      const statusL = oneLine(b[`StatusName${L}`]);
+      const url = lang === "fr"
+        ? `https://www.parl.ca/legisinfo/fr/projet-de-loi/${sess}/${n.toLowerCase()}`
+        : `https://www.parl.ca/legisinfo/en/bill/${sess}/${n.toLowerCase()}`;
+      for (const [k, d] of events) {
+        const id = hashId(`${url}#${k}`);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const ev = BILL_EVENTS[k];
+        const v = tallyFor(votes, n, d, k);
+        const tallyLine = v ? (lang === "fr" ? ` Vote par appel nominal : ${v.yeas} pour, ${v.nays} contre.` : ` Recorded vote: ${v.yeas} for, ${v.nays} against.`) : "";
+        const statusLine = (k === "defeated" || k === "withdrawn") && statusL ? (lang === "fr" ? ` Statut officiel : ${statusL}.` : ` Official status: ${statusL}.`) : "";
+        const raw = lang === "fr"
+          ? `Registre parlementaire — projet de loi émanant du gouvernement ${n}, « ${longT} ». Parrain : ${sponsor || "non précisé"}. Événement : le projet de loi ${ev.frLine} le ${longDate(d, "fr")}.${tallyLine}${statusLine} Résumé législatif : ${summary || "non disponible"}`
+          : `Parliamentary record — government bill ${n}, "${longT}". Sponsor: ${sponsor || "not listed"}. Event: the bill ${ev.enLine} on ${longDate(d, "en")}.${tallyLine}${statusLine} Legislative summary: ${summary || "not available"}`;
+        out.push({
+          id, date: d, lang, kind: "official", type: "Bill", fixedType: true, fixedTitle: true, record: "bill", ref: n,
+          src: lang === "fr" ? "Parlement du Canada (LEGISinfo)" : "Parliament of Canada (LEGISinfo)", url,
+          title: ev[lang](n, title, v),
+          sum: clip(summary || longT, OFFICIAL_SUMMARY_CHARS),
+          cat: guessCategory(`${title} ${longT} ${summary}`),
+          raw: clip(raw, 2400)
+        });
+      }
+    }
+  }
+  console.log(`  Parliament — government bills: ${gov} bills (${ended} defeated or withdrawn), ${out.length} new milestone entries`);
+  return out;
+}
+
+/* ---- Canada Gazette, Part II: regulations and orders ---- */
+async function gazetteIssues(lang, since) {
+  const feed = await parser.parseURL(`https://www.gazette.gc.ca/rss/p2-${lang === "fr" ? "fra" : "eng"}.xml`);
+  const out = [];
+  for (const it of feed.items || []) {
+    const m = String(it.link || "").match(/\/rp-pr\/p2\/\d{4}\/(\d{4}-\d{2}-\d{2})(?:-[a-z]\d+)?\/html\/index-(?:eng|fra)\.html$/i);
+    if (m && m[1] >= since) out.push({ date: m[1], url: it.link });
+  }
+  return out;
+}
+function parseGazetteIndex(html, issueUrl, issueDate, lang) {
+  const out = []; const done = new Set();
+  const re = /<a\b[^>]*href="([^"]*?(sor-dors|si-tr)(\d+)-(?:eng|fra)\.html)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const regRe = lang === "fr" ? /\b(DORS|TR)\/(\d{4})-(\d+)/ : /\b(SOR|SI)\/(\d{4})-(\d+)/;
+  let m;
+  while ((m = re.exec(html))) {
+    let url; try { url = new URL(decodeEntities(m[1]), issueUrl).href; } catch { continue; }
+    const title = oneLine(htmlToText(m[4]));
+    if (done.has(url) || !/[A-Za-zÀ-ÿ]{3}/.test(title)) continue;   // skip page-number or icon links
+    done.add(url);
+    const isSor = m[2].toLowerCase() === "sor-dors";
+    const num = String(+m[3]);
+    const after = oneLine(htmlToText(html.slice(re.lastIndex, re.lastIndex + 700)));
+    const before = oneLine(htmlToText(html.slice(Math.max(0, m.index - 400), m.index)));
+    const regM = (after.match(regRe) || before.match(regRe));
+    const year = regM && regM[3] === num ? regM[2] : issueDate.slice(0, 4);
+    const dm = after.match(/\b(\d{2})\/(\d{2})\/(\d{2})\b/);
+    const regDate = dm && `20${dm[3]}-${dm[2]}-${dm[1]}` <= issueDate ? `20${dm[3]}-${dm[2]}-${dm[1]}` : issueDate;
+    const prefix = lang === "fr" ? (isSor ? "DORS" : "TR") : (isSor ? "SOR" : "SI");
+    out.push({ url, isSor, regNo: `${prefix}/${year}-${num}`, title, date: regDate });
+  }
+  return out;
+}
+async function gazetteDetail(url, lang) {
+  const html = await getText(url, "text/html");
+  const main = (html.match(/<main\b[\s\S]*?<\/main>/i) || [html])[0];
+  const text = htmlToText(main);
+  const pc = (text.match(lang === "fr" ? /\bC\.P\.\s*(\d{4}-\d+)/ : /\bP\.C\.\s*(\d{4}-\d+)/) || [])[1] || null;
+  const markers = lang === "fr"
+    ? [/RÉSUMÉ DE L[’']ÉTUDE D[’']IMPACT DE LA RÉGLEMENTATION/i, /NOTE EXPLICATIVE/i, /\bRésumé\b/]
+    : [/REGULATORY IMPACT ANALYSIS STATEMENT/i, /EXPLANATORY NOTE/i, /Executive summary/i];
+  let start = -1;
+  for (const r of markers) { const i = text.search(r); if (i >= 0) { start = i; break; } }
+  const body = oneLine(start >= 0 ? text.slice(start, start + 1800) : text.slice(0, 1400));
+  return { pc, body };
+}
+async function pullGazette(seen, since) {
+  const out = []; let issuesSeen = 0;
+  for (const lang of ["en", "fr"]) {
+    const issues = await gazetteIssues(lang, since);
+    issuesSeen += issues.length;
+    const todo = [];
+    for (const iss of issues) {
+      let html;
+      try { html = await getText(iss.url, "text/html"); }
+      catch (e) { console.warn(`  Canada Gazette issue ${iss.date} (${lang}): FAILED — ${e.message}`); continue; }
+      for (const it of parseGazetteIndex(html, iss.url, iss.date, lang)) {
+        const id = hashId(it.url);
+        if (seen.has(id) || it.date < MANDATE_START) continue;
+        seen.add(id);
+        todo.push({ ...it, id });
+      }
+    }
+    let failed = 0;
+    const recs = await mapLimit(todo, 4, async (it) => {
+      let d = { pc: null, body: "" };
+      try { d = await gazetteDetail(it.url, lang); } catch { failed++; }
+      const isOic = !it.isSor && !!d.pc;
+      const ref = d.pc ? `${it.regNo} · ${lang === "fr" ? "C.P." : "P.C."} ${d.pc}` : it.regNo;
+      const raw = lang === "fr"
+        ? `Gazette du Canada, Partie II — ${it.regNo}${d.pc ? `, pris par décret C.P. ${d.pc}` : ""}, enregistré le ${longDate(it.date, "fr")}. Titre : ${it.title}. ${d.body}`
+        : `Canada Gazette, Part II — ${it.regNo}${d.pc ? `, made by order in council P.C. ${d.pc}` : ""}, registered ${longDate(it.date, "en")}. Title: ${it.title}. ${d.body}`;
+      return {
+        id: it.id, date: it.date, lang, kind: "official", type: isOic ? "Order in council" : "Regulation", fixedType: true,
+        record: "regulation", ref, src: lang === "fr" ? "Gazette du Canada, Partie II" : "Canada Gazette, Part II", url: it.url,
+        title: it.title, sum: clip(d.body.replace(/^(REGULATORY IMPACT ANALYSIS STATEMENT|EXPLANATORY NOTE|RÉSUMÉ DE L.ÉTUDE D.IMPACT DE LA RÉGLEMENTATION|NOTE EXPLICATIVE)\s*(\([^)]*\))?\s*/i, ""), 300),
+        cat: guessCategory(`${it.title} ${d.body}`), raw: clip(raw, 2400)
+      };
+    });
+    out.push(...recs);
+    if (failed) console.warn(`  Canada Gazette (${lang}): ${failed} instrument pages could not be read (summarized from title only)`);
+  }
+  console.log(`  Canada Gazette, Part II: ${issuesSeen} issues checked, ${out.length} new instruments`);
+  return out;
+}
+
+// Pull all formal-record sources; one source failing never blocks the others.
+async function pullFormal(seen, gazetteSince) {
+  const fresh = []; let ok = 0, total = 0;
+  let votes = [];
+  total++;
+  try {
+    votes = await collectVotes();
+    await writeFile(VOTES_FILE, JSON.stringify({ generatedAt: new Date().toISOString(),
+      note: "House of Commons recorded votes, kept for the Dossier 2.0 big-picture view; not shown as feed entries.", count: votes.length, votes }));
+    ok++;
+    console.log(`  Parliament — House votes: ${votes.length} recorded votes saved to ${VOTES_FILE} (not shown in the feed)`);
+  } catch (e) { console.warn(`  Parliament — votes: FAILED — ${e.message} (bills still load, without tallies)`); }
+  for (const [name, fn] of [["Parliament — bills", () => pullBills(seen, votes)], ["Canada Gazette", () => pullGazette(seen, gazetteSince)]]) {
+    total++;
+    try { fresh.push(...(await fn())); ok++; }
+    catch (e) { console.warn(`  ${name}: FAILED — ${e.message}`); }
+  }
+  return { fresh, ok, total };
+}
+
+/* ----------------------------------------------------------------------------
  * 8. MAIN
  * --------------------------------------------------------------------------*/
 async function pullFresh(seen) {
@@ -301,6 +584,11 @@ async function pullFresh(seen) {
     } catch (e) {
       console.warn(`  ${s.feed.src}: FAILED — ${e.message}`);
     }
+  }
+  if (!TEST) {
+    const since = new Date(Date.now() - GAZETTE_RECENT_DAYS * 864e5).toISOString().slice(0, 10);
+    const f = await pullFormal(seen, since);
+    fresh.push(...f.fresh); feedsOk += f.ok; feedsTotal += f.total;
   }
   return { fresh, feedsOk, feedsTotal };
 }
@@ -391,6 +679,8 @@ async function run() {
       await pullArchive({ dept: null, src: lang === "en" ? "Government of Canada" : "Gouvernement du Canada", kind: "official", type: "Announcement", lang });
       for (const d of DEPTS) await pullArchive({ dept: d.code, src: d[lang], kind: "official", type: d.type, lang });
     }
+    const formal = await pullFormal(seen, from);
+    fresh.push(...formal.fresh);
 
     const merged = []; const ids = new Set();
     for (const r of [...fresh, ...(existing.items || [])]) { if (ids.has(r.id)) continue; ids.add(r.id); merged.push(r); }
@@ -417,12 +707,12 @@ async function run() {
       if (rec.kind !== "official" || rec.ai) continue;   // never rewrite news; keep excerpt + link
       if (aiCount >= AI_MAX) break;
       try {
-        const e = await enrich(`${rec.title}\n\n${rec.sum || ""}`, rec.lang);
-        rec.title = e.headline || rec.title;
+        const e = await enrich(rec.raw || `${rec.title}\n\n${rec.sum || ""}`, rec.lang);
+        if (!rec.fixedTitle) rec.title = e.headline || rec.title;
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
-        rec.type = matchType(e.type) || rec.type;
-        rec.ai = true;
+        if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
+        rec.ai = true; delete rec.raw;
         aiCount++;
       } catch (err) {
         enrichFailures++; console.warn(`  enrich failed (${rec.id}): ${err.message}`);
@@ -435,12 +725,12 @@ async function run() {
       if (aiCount >= AI_MAX) break;
       if (rec.kind !== "official" || rec.ai) continue;
       try {
-        const e = await enrich(`${rec.title}\n\n${rec.sum || ""}`, rec.lang);
-        rec.title = e.headline || rec.title;
+        const e = await enrich(rec.raw || `${rec.title}\n\n${rec.sum || ""}`, rec.lang);
+        if (!rec.fixedTitle) rec.title = e.headline || rec.title;
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
-        rec.type = matchType(e.type) || rec.type;
-        rec.ai = true;
+        if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
+        rec.ai = true; delete rec.raw;
         aiCount++; healed++;
       } catch (err) {
         enrichFailures++; console.warn(`  backfill failed (${rec.id}): ${err.message}`);
@@ -473,6 +763,7 @@ async function run() {
     if (!USE_AI && !NO_AI && backlog > 0) problems.push("AI is off but summaries are pending — is the API key set?");
     if (enrichFailures > 25) problems.push(`${enrichFailures} summaries failed this run (API problem?)`);
     if (trimmed > 0) problems.push(`${trimmed} oldest entries were dropped by the ${MAX_ITEMS}-item ceiling — raise MAX_ITEMS`);
+    problems.push(...FORMAL_WARNINGS);
     if (w.mb > SIZE_ALERT_MB) problems.push(`data.json is ${w.mb.toFixed(1)} MB — nearing the 25 MiB hosting limit; time to split the archive by year`);
     if (problems.length) {
       console.error("HEALTH CHECK FAILED — " + problems.join("; "));
