@@ -26,10 +26,11 @@ jobs:
       - name: Commit archive
         if: ${{ !cancelled() }}
         run: |
-          node -e "for (const f of ['data.json','recent.json']) JSON.parse(require('fs').readFileSync(f,'utf8'))"
+          node -e "for (const f of ['data.json','recent.json','votes.json']) if (f !== 'votes.json' || require('fs').existsSync(f)) JSON.parse(require('fs').readFileSync(f,'utf8'))"
           git config user.name "dossier-bot"
           git config user.email "dossier-bot@users.noreply.github.com"
           git add data.json recent.json
+          if [ -f votes.json ]; then git add votes.json; fi
           git diff --staged --quiet || git commit -m "backfill: mandate archive since ${{ inputs.from }}"
           for attempt in 1 2 3; do
             if git push; then exit 0; fi
