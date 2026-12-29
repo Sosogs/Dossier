@@ -1,131 +1,124 @@
-// Official-records probe, round 2 (read-only).
-// Round 1 confirmed Parliament (bills, votes) and the Canada Gazette; those are
-// now built into ingest.mjs. This round works out how to read the two sources
-// that have no ready-made feed: the orders-in-council registry and the
-// Parliamentary Budget Officer. It writes nothing, changes nothing and uses no
-// API credit.
+// Official-records probe, round 3 (read-only).
+// Round 2 found the Parliamentary Budget Officer's publication data
+// (rest-393962616e6b.pbo-dpb.ca/publications) and saw the orders-in-council
+// registry refuse every connection. This round works out how the PBO list pages
+// back through older reports and how each report's public page is addressed,
+// and records exactly why the registry refused. It writes nothing, changes
+// nothing and uses no API credit.
+
+import { lookup } from "node:dns/promises";
 
 const UA = "Mozilla/5.0 (compatible; DossierBot/1.0; +https://thedossier.ca)";
-const cut = (s, n) => { s = String(s).replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n) + "…" : s; };
-const text = (h) => String(h).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+const BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+const cut = (s, n) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n) + "…" : s; };
+const why = (e) => { const c = e && e.cause; return cut([e && e.message, c && (c.code || c.name), c && c.message].filter(Boolean).join(" · "), 300); };
 
 async function get(url, opts = {}) {
-  const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(30000), ...opts, headers: { "User-Agent": UA, Accept: "*/*", ...(opts.headers || {}) } });
-  return { status: res.status, ct: res.headers.get("content-type") || "?", url: res.url, cookie: res.headers.get("set-cookie") || "", body: await res.text() };
+  const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(opts.timeout || 30000),
+    headers: { "User-Agent": opts.ua || UA, Accept: opts.accept || "*/*" } });
+  return { status: res.status, ct: res.headers.get("content-type") || "?", url: res.url, body: await res.text() };
 }
-function show(r, label) {
-  console.log(`\n${label}\n  HTTP ${r.status} · ${r.ct} · ${(r.body.length / 1024).toFixed(0)} KB${r.url ? ` · ${r.url}` : ""}`);
+async function tryGet(label, url, opts) {
+  try {
+    const r = await get(url, opts);
+    console.log(`\n${label}\n  GET ${url}\n  HTTP ${r.status} · ${r.ct} · ${(r.body.length / 1024).toFixed(0)} KB${r.url !== url ? ` · now at ${r.url}` : ""}`);
+    return r;
+  } catch (e) {
+    console.log(`\n${label}\n  GET ${url}\n  FAILED — ${why(e)}`);
+    return null;
+  }
+}
+const pageTitle = (html) => cut((String(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "(no title)", 120);
+
+/* ---------------- PARLIAMENTARY BUDGET OFFICER ---------------- */
+console.log("=== PARLIAMENTARY BUDGET OFFICER ===");
+const API = "https://rest-393962616e6b.pbo-dpb.ca/";
+let first = null;
+const r1 = await tryGet("1. Publication list, page 1", `${API}publications`, { accept: "application/json" });
+if (r1 && r1.status === 200) {
+  let j = null;
+  try { j = JSON.parse(r1.body); } catch (e) { console.log(`  not JSON — ${why(e)}`); }
+  if (j) {
+    const data = Array.isArray(j) ? j : Array.isArray(j.data) ? j.data : [];
+    console.log(`  top-level keys: ${Array.isArray(j) ? "(a plain list)" : Object.keys(j).join(", ")}`);
+    for (const k of Object.keys(Array.isArray(j) ? {} : j)) if (k !== "data") console.log(`  ${k}: ${cut(JSON.stringify(j[k]), 600)}`);
+    console.log(`  records on this page: ${data.length}`);
+    if (data.length) {
+      first = data[0];
+      console.log(`  fields in a record: ${Object.keys(first).join(", ")}`);
+      if (first.metadata && typeof first.metadata === "object") console.log(`  fields in metadata: ${Object.keys(first.metadata).join(", ")}`);
+      console.log(`  first record, in full (cut at 2500 characters):\n    ${cut(JSON.stringify(first), 2500)}`);
+      const dates = data.map((d) => String(d.release_date || d.is_published || "").slice(0, 10)).filter(Boolean).sort();
+      console.log(`  release dates on this page: ${dates[0]} → ${dates.at(-1)}`);
+      const prefixes = {};
+      for (const d of data) { const p = String(d.id || d.internal_id || "").split("-")[0] || "?"; prefixes[p] = (prefixes[p] || 0) + 1; }
+      console.log(`  kinds of publication (by id prefix): ${JSON.stringify(prefixes)}`);
+      console.log("  first 12 on this page:");
+      for (const d of data.slice(0, 12)) console.log(`    ${String(d.release_date || "").slice(0, 10)}  ${d.id}  ${cut(d.title_en, 90)}`);
+      // Anything in the record that looks like a web address or a slug.
+      const links = [];
+      const walk = (o, path) => {
+        if (o && typeof o === "object") { for (const [k, v] of Object.entries(o)) walk(v, path ? `${path}.${k}` : k); return; }
+        if (typeof o === "string" && (/^https?:\/\//.test(o) || /slug|url|link|path|permalink/i.test(path))) links.push(`${path} = ${cut(o, 160)}`);
+      };
+      walk(first, "");
+      console.log(`  web addresses or slugs inside the first record:${links.length ? "\n    " + links.slice(0, 25).join("\n    ") : " none"}`);
+    }
+  }
+}
+
+console.log("\n2. Paging back through older publications");
+for (const q of ["page=2", "page=5", "page=10", "page=30", "per_page=100", "page=2&per_page=100", "limit=100", "after=2025-03-01"]) {
+  const r = await tryGet(`  ?${q}`, `${API}publications?${q}`, { accept: "application/json" });
+  if (r && r.status === 200) {
+    try {
+      const j = JSON.parse(r.body); const data = Array.isArray(j) ? j : j.data || [];
+      const dates = data.map((d) => String(d.release_date || "").slice(0, 10)).filter(Boolean).sort();
+      console.log(`  records: ${data.length} · dates ${dates[0] || "-"} → ${dates.at(-1) || "-"} · first id ${data[0] && data[0].id}`);
+    } catch { console.log("  not JSON"); }
+  }
+}
+
+console.log("\n3. The home page feed the site itself uses");
+for (const path of ["feed/publications?page=1", "feed/publications,blogs,research-tools,news-releases?page=1"]) {
+  const r = await tryGet(`  ${path}`, `${API}${path}`, { accept: "application/json" });
+  if (r && r.status === 200) console.log(`  starts with: ${cut(r.body, 900)}`);
+}
+
+console.log("\n4. One publication by its id");
+if (first && first.id) {
+  for (const path of [`publications/${first.id}`, `publications/${encodeURIComponent(first.id)}?lang=en`]) {
+    const r = await tryGet(`  ${path}`, `${API}${path}`, { accept: "application/json" });
+    if (r && r.status === 200) console.log(`  starts with: ${cut(r.body, 1500)}`);
+  }
+}
+
+console.log("\n5. Where each report's public page lives (the site answers 404 for pages that don't exist)");
+if (first && first.id) {
+  const id = first.id;
+  const slugEn = String(first.title_en || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const candidates = [
+    `https://www.pbo-dpb.ca/en/publications/${id}`,
+    `https://www.pbo-dpb.ca/en/publications/${id}--${slugEn}`,
+    `https://www.pbo-dpb.ca/en/publications/${id.toLowerCase()}`,
+    `https://www.pbo-dpb.ca/fr/publications/${id}`,
+    `https://www.pbo-dpb.ca/en/publication/${id}`,
+    `https://www.pbo-dpb.ca/en/reports/${id}`
+  ];
+  for (const u of candidates) {
+    const r = await tryGet("  candidate", u, { accept: "text/html" });
+    if (r) console.log(`  page title: ${pageTitle(r.body)}`);
+  }
 }
 
 /* ---------------- ORDERS IN COUNCIL ---------------- */
-console.log("=== ORDERS IN COUNCIL ===");
-const OIC = "https://orders-in-council.canada.ca/index.php?lang=en";
-let cookie = "", form = null;
-try {
-  const r = await get(OIC);
-  show(r, `GET ${OIC}`);
-  cookie = (r.cookie.match(/[^;,\s]+=[^;,\s]+/g) || []).filter((c) => !/^(path|expires|domain|max-age|samesite)=/i.test(c)).join("; ");
-  console.log(`  cookies: ${cookie || "(none)"}`);
-  for (const m of r.body.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
-    if (!/pcNumber/.test(m[2])) continue;
-    const attrs = m[1].replace(/\s+/g, " ").trim();
-    const fields = [];
-    for (const f of m[2].matchAll(/<(input|select|textarea|button)\b([^>]*)>/gi)) {
-      const a = f[2];
-      const name = (a.match(/name="([^"]*)"/i) || [])[1];
-      if (!name) continue;
-      const type = (a.match(/type="([^"]*)"/i) || [])[1] || f[1].toLowerCase();
-      const value = (a.match(/value="([^"]*)"/i) || [])[1] || "";
-      fields.push({ name, type, value });
-    }
-    for (const s of m[2].matchAll(/<select\b[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/select>/gi)) {
-      const opts = [...s[2].matchAll(/<option\b[^>]*value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/gi)].map((o) => `${o[1]}=${cut(text(o[2]), 30)}`);
-      const f = fields.find((x) => x.name === s[1]);
-      if (f) { f.options = opts.slice(0, 8).join(" | ") + (opts.length > 8 ? ` | …(${opts.length} options)` : ""); f.value = (s[2].match(/<option\b[^>]*selected[^>]*value="([^"]*)"/i) || s[2].match(/<option\b[^>]*value="([^"]*)"/i) || [])[1] || ""; }
-    }
-    form = { attrs, fields };
-    console.log(`  SEARCH FORM ${attrs}`);
-    for (const f of fields) console.log(`    - ${f.name} [${f.type}] default="${cut(f.value, 40)}"${f.options ? `  options: ${f.options}` : ""}`);
-  }
-} catch (e) { console.log(`  FAILED — ${e.message}`); }
-
-function describeResults(body) {
-  const t = text(body);
-  const pcs = [...new Set(t.match(/\b20\d{2}-\d{3,4}\b/g) || [])];
-  console.log(`  P.C.-style numbers found: ${pcs.length}${pcs.length ? ` (e.g. ${pcs.slice(0, 6).join(", ")})` : ""}`);
-  const links = [...new Set([...body.matchAll(/href="([^"]+)"/gi)].map((m) => m[1].replace(/&amp;/g, "&")).filter((h) => /attach|pcNumber|details|view|\.pdf/i.test(h)))];
-  console.log(`  result-like links: ${links.length}${links.length ? ` (e.g. ${links.slice(0, 4).join("  |  ")})` : ""}`);
-  const i = t.search(/\b20\d{2}-\d{3,4}\b/);
-  if (i >= 0) console.log(`  text around first result: ${cut(t.slice(Math.max(0, i - 200), i + 900), 1100)}`);
-  else console.log(`  page text starts: ${cut(t.slice(0, 600), 600)}`);
-  const pages = t.match(/(\d+)\s*(results?|résultats?|records?|of\s+\d+)/i);
-  if (pages) console.log(`  count hint: "${pages[0]}"`);
-}
-
-if (form) {
-  const base = Object.fromEntries(form.fields.filter((f) => !["submit", "button", "reset", "checkbox", "radio"].includes(f.type)).map((f) => [f.name, f.value]));
-  const submitVal = (form.fields.find((f) => f.name === "searchList") || {}).value || "Search";
-  delete base.clear;
-  const action = (form.attrs.match(/action="([^"]*)"/i) || [])[1];
-  const target = action ? new URL(action, OIC).href : OIC;
-  const variants = [
-    ["ISO dates", { fromDate: "2026-09-01", toDate: "2026-10-19" }],
-    ["ISO dates + search button", { fromDate: "2026-09-01", toDate: "2026-10-19", searchList: submitVal }],
-    ["slash dates + search button", { fromDate: "2026/09/01", toDate: "2026/10/19", searchList: submitVal }],
-    ["P.C. number only + search button", { pcNumber: "2025-0300", searchList: submitVal }]
-  ];
-  for (const [label, over] of variants) {
-    try {
-      const body = new URLSearchParams({ ...base, ...over, leaveBlank: "" }).toString();
-      const r = await get(target, { method: "POST", body, headers: { "Content-Type": "application/x-www-form-urlencoded", Referer: OIC, ...(cookie ? { Cookie: cookie } : {}) } });
-      show(r, `POST ${target}  [${label}]  body: ${cut(body, 300)}`);
-      describeResults(r.body);
-    } catch (e) { console.log(`\nPOST [${label}] FAILED — ${e.message}`); }
-  }
-}
-for (const u of [
-  "https://orders-in-council.canada.ca/results.php?lang=en&fromDate=2026-09-01&toDate=2026-10-19",
-  "https://orders-in-council.canada.ca/attachment.php?attach=47000&lang=en"
-]) {
-  try { const r = await get(u, cookie ? { headers: { Cookie: cookie } } : {}); show(r, `GET ${u}`); describeResults(r.body); }
-  catch (e) { console.log(`\nGET ${u} FAILED — ${e.message}`); }
-}
-
-/* ---------------- PARLIAMENTARY BUDGET OFFICER ---------------- */
-console.log("\n=== PARLIAMENTARY BUDGET OFFICER ===");
-let apiRoot = "https://rest-393962616e6b.pbo-dpb.ca/";
-try {
-  const r = await get("https://www.pbo-dpb.ca/en/publications");
-  show(r, "GET https://www.pbo-dpb.ca/en/publications");
-  apiRoot = (r.body.match(/data-apiroot="([^"]+)"/) || [])[1] || apiRoot;
-  console.log(`  apiroot: ${apiRoot}`);
-  const scripts = [...new Set([...r.body.matchAll(/<script\b[^>]*src="([^"]+\.js)"/gi), ...r.body.matchAll(/<link\b[^>]*href="([^"]+\.js)"/gi)].map((m) => new URL(m[1], "https://www.pbo-dpb.ca/").href))];
-  console.log(`  scripts: ${scripts.length}`);
-  const found = new Set();
-  for (const s of scripts.slice(0, 12)) {
-    try {
-      const js = (await get(s)).body;
-      for (const m of js.matchAll(/["'`]([^"'`\s]{0,80}(publication|report|search|feed|rss)[^"'`\s]{0,80})["'`]/gi)) {
-        if (/\.(css|png|svg|woff)/i.test(m[1]) || m[1].length < 4) continue;
-        found.add(m[1]);
-      }
-      for (const m of js.matchAll(/apiroot[\s\S]{0,160}/gi)) found.add("…" + cut(m[0], 160));
-    } catch {}
-  }
-  console.log(`  strings in the site's code mentioning publications/reports/search/feed (up to 40):`);
-  [...found].slice(0, 40).forEach((f) => console.log(`    ${cut(f, 200)}`));
-} catch (e) { console.log(`  FAILED — ${e.message}`); }
-for (const path of ["", "publications", "api/publications", "v1/publications", "en/publications", "publications?lang=en", "api/v1/publications", "search"]) {
-  const u = new URL(path, apiRoot).href;
-  try {
-    const r = await get(u, { headers: { Accept: "application/json" } });
-    show(r, `GET ${u}`);
-    console.log(`  starts with: ${cut(r.body, 500)}`);
-  } catch (e) { console.log(`\nGET ${u} FAILED — ${e.message}`); }
-}
-for (const u of ["https://www.pbo-dpb.ca/en/feed", "https://www.pbo-dpb.ca/feed.xml", "https://www.pbo-dpb.ca/sitemap.xml", "https://www.pbo-dpb.ca/en/publications.rss"]) {
-  try { const r = await get(u); show(r, `GET ${u}`); console.log(`  starts with: ${cut(r.body, 300)}`); }
-  catch (e) { console.log(`\nGET ${u} FAILED — ${e.message}`); }
-}
+console.log("\n=== ORDERS IN COUNCIL (why did it refuse?) ===");
+const host = "orders-in-council.canada.ca";
+try { const a = await lookup(host, { all: true }); console.log(`  name lookup: ${a.map((x) => x.address).join(", ")}`); }
+catch (e) { console.log(`  name lookup FAILED — ${why(e)}`); }
+await tryGet("  as Dossier", `https://${host}/index.php?lang=en`, { timeout: 20000 });
+await tryGet("  as an ordinary browser", `https://${host}/index.php?lang=en`, { ua: BROWSER_UA, accept: "text/html", timeout: 20000 });
+await tryGet("  plain http", `http://${host}/index.php?lang=en`, { timeout: 20000 });
+await tryGet("  another Government of Canada site, for comparison", "https://www.canada.ca/en.html", { timeout: 20000 });
 
 console.log("\nProbe complete.");
