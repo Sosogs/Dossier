@@ -397,6 +397,21 @@ function pascalKeys(o) {
   return out;
 }
 const isYes = (v) => v === true || v === 1 || /^(true|1)$/i.test(String(v ?? "").trim());
+// Parliament's own numbering rule (House of Commons Procedure and Practice; Senate
+// rules): government bills are C-2 to C-200 in the House and S-2 to S-200 in the
+// Senate; C-1 and S-1 are the symbolic pro forma bills. LEGISinfo's
+// IsGovernmentBill flag stopped marking any bill (Dec 2026), so the number is the
+// primary test, with the flag and the bill-type label as back-ups.
+function billKind(b) {
+  const m = String(b.NumberCode || "").trim().match(/^([CS])-(\d+)$/i);
+  const num = m ? +m[2] : NaN;
+  const typeLabel = [b.BillDocumentTypeNameEn, b.BillTypeNameEn].filter(Boolean).join(" ");
+  const byNumber = num >= 2 && num <= 200;
+  const byFlag = isYes(b.IsGovernmentBill);
+  const byType = /\bgovernment\b/i.test(typeLabel);
+  const proForma = num === 1 || /pro forma/i.test(String(b.StatusNameEn || ""));
+  return { gov: !proForma && (byNumber || byFlag || byType), proForma, byNumber, byFlag, byType };
+}
 
 async function pullBills(seen, votes = []) {
   const byId = new Map();
@@ -418,24 +433,32 @@ async function pullBills(seen, votes = []) {
   if (bills.length && bills.every((b) => b.IsSessionOngoing === false || /^false$/i.test(String(b.IsSessionOngoing)))) {
     FORMAL_WARNINGS.push(`Parliament session ${PARL_SESSIONS.join(", ")} has ended — add the new session to PARL_SESSIONS in ingest.mjs`);
   }
-  const out = []; let gov = 0, ended = 0;
+  const out = []; let gov = 0, ended = 0, milestones = 0;
+  const signals = { number: 0, flag: 0, type: 0 }; let sampleShown = false;
   for (const b of bills) {
-    if (!isYes(b.IsGovernmentBill) || isYes(b.IsProForma)) continue;
-    const n = oneLine(b.NumberCode);
+    const kind = billKind(b);
+    if (kind.byNumber && !sampleShown) {   // one line showing how LEGISinfo describes a government bill today
+      sampleShown = true;
+      console.log(`  LEGISinfo sample — ${b.NumberCode}: IsGovernmentBill=${JSON.stringify(b.IsGovernmentBill)}, type="${oneLine(b.BillDocumentTypeNameEn)}", status="${oneLine(b.StatusNameEn)}", first reading=${isoDay(b.PassedHouseFirstReadingDateTime) || isoDay(b.PassedSenateFirstReadingDateTime) || "none"}`);
+    }
+    if (!kind.gov) continue;
+    const n = oneLine(b.NumberCode).toUpperCase();
     if (!n) continue;
-    gov++;
+    gov++; if (kind.byNumber) signals.number++; if (kind.byFlag) signals.flag++; if (kind.byType) signals.type++;
+    const senateBill = /^S-/.test(n) || isYes(b.IsSenateBill);
     const sess = b.SessionKey;
     const status = oneLine(b.StatusNameEn);
     const lastDate = isoDay(b.LatestBillEventDateTime) || isoDay(b.LatestCompletedBillStageDateTime);
     const endKey = /defeat/i.test(status) ? "defeated" : /withdr/i.test(status) ? "withdrawn" : null;
     if (endKey) ended++;
     const events = [
-      ["introduced", b.IsSenateBill ? b.PassedSenateFirstReadingDateTime : b.PassedHouseFirstReadingDateTime],
+      ["introduced", senateBill ? b.PassedSenateFirstReadingDateTime : b.PassedHouseFirstReadingDateTime],
       ["house", b.PassedHouseThirdReadingDateTime],
       ["senate", b.PassedSenateThirdReadingDateTime],
       ["assent", b.ReceivedRoyalAssentDateTime],
       ...(endKey ? [[endKey, lastDate]] : [])
     ].map(([k, v]) => [k, isoDay(v)]).filter(([, d]) => d && d >= MANDATE_START);
+    milestones += events.length;
     for (const lang of ["en", "fr"]) {
       const L = lang === "fr" ? "Fr" : "En";
       const title = clip(oneLine(b[`ShortTitle${L}`]) || oneLine(b[`LongTitle${L}`]), 180);
@@ -468,10 +491,11 @@ async function pullBills(seen, votes = []) {
       }
     }
   }
-  console.log(`  Parliament — bills: ${received} received from LEGISinfo, ${gov} government bills (${ended} defeated or withdrawn), ${out.length} new milestone entries`);
+  console.log(`  Parliament — bills: ${received} received from LEGISinfo, ${gov} government bills (recognized by number ${signals.number}, flag ${signals.flag}, type label ${signals.type}; ${ended} defeated or withdrawn), ${milestones} milestones on record, ${out.length} new entries`);
   // Data arrived but nothing was recognized: a format change, not an outage. Turn the run red.
   if (received === 0) FORMAL_WARNINGS.push("Parliament's bill list (LEGISinfo) came back empty — check PARL_SESSIONS in ingest.mjs");
   else if (gov === 0) FORMAL_WARNINGS.push(`Parliament sent ${received} bills but none were recognized as government bills — LEGISinfo's format may have changed (first fields: ${firstFields})`);
+  else if (milestones === 0) FORMAL_WARNINGS.push(`Parliament sent ${gov} government bills but none had readable dates — LEGISinfo's date fields may have changed`);
   return out;
 }
 
