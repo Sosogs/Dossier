@@ -387,22 +387,44 @@ const BILL_EVENTS = {
     fr: (n, t) => `Le projet de loi ${n} est retiré : ${t}`,            frLine: "a été retiré" }
 };
 
+// LEGISinfo can answer with "IsGovernmentBill"-style field names or with
+// "isGovernmentBill"-style ones depending on how it is asked, and may wrap the
+// list in an object. Accept every shape so the bills never silently vanish.
+function pascalKeys(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return o;
+  const out = {};
+  for (const [k, v] of Object.entries(o)) out[k.charAt(0).toUpperCase() + k.slice(1)] = v;
+  return out;
+}
+const isYes = (v) => v === true || v === 1 || /^(true|1)$/i.test(String(v ?? "").trim());
+
 async function pullBills(seen, votes = []) {
   const byId = new Map();
+  let received = 0, firstFields = "";
   for (const s of PARL_SESSIONS) {
-    const list = JSON.parse(await getText(`https://www.parl.ca/legisinfo/en/bills/json?parlsession=${s}`, "application/json"));
-    for (const b of Array.isArray(list) ? list : []) byId.set(b.Id, b);
+    // Ask exactly the way the validated probe did ("any format").
+    let list = JSON.parse(await getText(`https://www.parl.ca/legisinfo/en/bills/json?parlsession=${s}`, "*/*"));
+    if (!Array.isArray(list)) list = Object.values(list || {}).find(Array.isArray) || [];
+    received += list.length;
+    if (!firstFields && list[0] && typeof list[0] === "object") firstFields = Object.keys(list[0]).slice(0, 6).join(", ");
+    for (const raw of list) {
+      const b = pascalKeys(raw);
+      if (!b || typeof b !== "object") continue;
+      b.SessionKey = b.ParliamentNumber && b.SessionNumber ? `${b.ParliamentNumber}-${b.SessionNumber}` : s;
+      byId.set(b.Id ?? `${b.SessionKey}-${b.NumberCode}`, b);
+    }
   }
   const bills = [...byId.values()];
-  if (bills.length && bills.every((b) => b.IsSessionOngoing === false)) {
+  if (bills.length && bills.every((b) => b.IsSessionOngoing === false || /^false$/i.test(String(b.IsSessionOngoing)))) {
     FORMAL_WARNINGS.push(`Parliament session ${PARL_SESSIONS.join(", ")} has ended — add the new session to PARL_SESSIONS in ingest.mjs`);
   }
   const out = []; let gov = 0, ended = 0;
   for (const b of bills) {
-    if (!b.IsGovernmentBill || b.IsProForma) continue;
+    if (!isYes(b.IsGovernmentBill) || isYes(b.IsProForma)) continue;
+    const n = oneLine(b.NumberCode);
+    if (!n) continue;
     gov++;
-    const n = b.NumberCode;
-    const sess = `${b.ParliamentNumber}-${b.SessionNumber}`;
+    const sess = b.SessionKey;
     const status = oneLine(b.StatusNameEn);
     const lastDate = isoDay(b.LatestBillEventDateTime) || isoDay(b.LatestCompletedBillStageDateTime);
     const endKey = /defeat/i.test(status) ? "defeated" : /withdr/i.test(status) ? "withdrawn" : null;
@@ -446,7 +468,10 @@ async function pullBills(seen, votes = []) {
       }
     }
   }
-  console.log(`  Parliament — government bills: ${gov} bills (${ended} defeated or withdrawn), ${out.length} new milestone entries`);
+  console.log(`  Parliament — bills: ${received} received from LEGISinfo, ${gov} government bills (${ended} defeated or withdrawn), ${out.length} new milestone entries`);
+  // Data arrived but nothing was recognized: a format change, not an outage. Turn the run red.
+  if (received === 0) FORMAL_WARNINGS.push("Parliament's bill list (LEGISinfo) came back empty — check PARL_SESSIONS in ingest.mjs");
+  else if (gov === 0) FORMAL_WARNINGS.push(`Parliament sent ${received} bills but none were recognized as government bills — LEGISinfo's format may have changed (first fields: ${firstFields})`);
   return out;
 }
 
@@ -498,15 +523,18 @@ async function gazetteDetail(url, lang) {
 }
 async function pullGazette(seen, since) {
   const out = []; let issuesSeen = 0;
+  const latest = {};
   for (const lang of ["en", "fr"]) {
-    const issues = await gazetteIssues(lang, since);
+    const issues = (await gazetteIssues(lang, since)).sort((a, b) => a.date.localeCompare(b.date));
     issuesSeen += issues.length;
-    const todo = [];
+    const todo = []; const found = [];
     for (const iss of issues) {
       let html;
       try { html = await getText(iss.url, "text/html"); }
       catch (e) { console.warn(`  Canada Gazette issue ${iss.date} (${lang}): FAILED — ${e.message}`); continue; }
-      for (const it of parseGazetteIndex(html, iss.url, iss.date, lang)) {
+      const listed = parseGazetteIndex(html, iss.url, iss.date, lang);
+      found.push(`${iss.date} (${listed.length})`);
+      for (const it of listed) {
         const id = hashId(it.url);
         if (seen.has(id) || it.date < MANDATE_START) continue;
         seen.add(id);
@@ -530,9 +558,12 @@ async function pullGazette(seen, since) {
       };
     });
     out.push(...recs);
+    latest[lang] = found.slice(-3).join(", ") || "none";
+    // Issue pages loaded but none listed anything: the page layout changed. Turn the run red.
+    if (found.length && found.every((f) => f.endsWith("(0)"))) FORMAL_WARNINGS.push(`Canada Gazette (${lang}): issue pages loaded but no instruments were recognized — the page format may have changed`);
     if (failed) console.warn(`  Canada Gazette (${lang}): ${failed} instrument pages could not be read (summarized from title only)`);
   }
-  console.log(`  Canada Gazette, Part II: ${issuesSeen} issues checked, ${out.length} new instruments`);
+  console.log(`  Canada Gazette, Part II: ${issuesSeen} issues checked, ${out.length} new instruments — latest issues (instruments listed): ${latest.en || "none"}`);
   return out;
 }
 
@@ -543,6 +574,7 @@ async function pullFormal(seen, gazetteSince) {
   total++;
   try {
     votes = await collectVotes();
+    if (!votes.length) FORMAL_WARNINGS.push("House of Commons votes came back empty — the votes page format may have changed");
     await writeFile(VOTES_FILE, JSON.stringify({ generatedAt: new Date().toISOString(),
       note: "House of Commons recorded votes, kept for the Dossier 2.0 big-picture view; not shown as feed entries.", count: votes.length, votes }));
     ok++;
