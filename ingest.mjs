@@ -180,12 +180,17 @@ It is NOT an action if that is all the item does:
 - ceremony: condolences, tributes, memorials, state funerals, illuminations of landmarks, ceremonies;
 - advisory: notice of an upcoming announcement, visit, trip, event or media availability;
 - courtesy: readout of a meeting or call that records no decision, agreement or commitment;
-- attendance: attending or speaking at an event without announcing anything new.
+- attendance: attending or speaking at an event, or a visit, without announcing anything new;
+- operational: routine operational notices, such as incidents, seizures or deaths in federal prisons, individual court or enforcement cases, service reminders and travel tips, festival screenings and appearances;
+- information: annual reports, studies, surveys and statistics that describe rather than decide (new guidelines, plans or strategies ARE actions).
 If an item marks an occasion AND announces funding, a decision, an agreement or a commitment, it IS an action. When unsure, treat it as an action.`;
-const OUT_REASONS = ["observance", "ceremony", "advisory", "courtesy", "attendance"];
+const OUT_REASONS = ["observance", "ceremony", "advisory", "courtesy", "attendance", "operational", "information"];
+// Raise SCOPE_VERSION whenever ACTION_TEST changes: every entry is then re-checked once on the next run.
+const SCOPE_VERSION = 2;
 const alwaysAction = (rec) => rec.record === "bill" || rec.record === "regulation";
-const needsScope = (rec) => rec.kind === "official" && !rec.scope;
+const needsScope = (rec) => rec.kind === "official" && (!rec.scope || (rec.scopeV || 1) < SCOPE_VERSION);
 function applyScope(rec, isAction, reason) {
+  rec.scopeV = SCOPE_VERSION;
   if (alwaysAction(rec) || isAction !== false) { rec.scope = "action"; delete rec.outWhy; return; }
   rec.scope = "out";
   rec.outWhy = OUT_REASONS.includes(String(reason)) ? String(reason) : "other";
@@ -870,7 +875,7 @@ async function run() {
     //    archive on the first run, then only stragglers). Batched to keep cost low.
     const pool = [...fresh, ...(existing.items || [])].filter(needsScope);
     for (const r of pool) if (alwaysAction(r)) applyScope(r, true);
-    const todo = pool.filter((r) => !r.scope && r.ai);
+    const todo = pool.filter((r) => needsScope(r) && r.ai);
     const batches = [];
     for (let k = 0; k < todo.length; k += SCOPE_BATCH) batches.push(todo.slice(k, k + SCOPE_BATCH));
     let checked = 0;
@@ -900,7 +905,7 @@ async function run() {
     const off = items.filter((i) => i.kind === "official");
     const out = off.filter((i) => i.scope === "out");
     const why = {}; for (const i of out) why[i.outWhy || "other"] = (why[i.outWhy || "other"] || 0) + 1;
-    const unchecked = off.filter((i) => !i.scope).length;
+    const unchecked = off.filter((i) => needsScope(i)).length;
     console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${unchecked} not yet checked`);
   }
 
