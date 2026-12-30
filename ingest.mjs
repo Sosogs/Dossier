@@ -178,7 +178,7 @@ const ACTION_TEST = `An ACTION is something the Government of Canada decides, ch
 It is NOT an action if that is all the item does:
 - observance: holiday or religious greetings, heritage months, awareness or commemorative days, anniversaries, celebrations;
 - ceremony: condolences, tributes, memorials, state funerals, illuminations of landmarks, ceremonies;
-- advisory: notice of an upcoming announcement, visit, trip, event or media availability;
+- advisory: notice of an upcoming announcement, visit, trip, event or media availability (a notice that funding or a measure WILL BE announced at an event is an advisory, even if it names the funding);
 - courtesy: readout of a meeting or call that records no decision, agreement or commitment;
 - attendance: attending or speaking at an event, or a visit, without announcing anything new;
 - operational: routine operational notices, such as incidents, seizures or deaths in federal prisons, individual court or enforcement cases, service reminders and travel tips, festival screenings and appearances;
@@ -234,6 +234,57 @@ ${list}`;
   let done = 0;
   recs.forEach((r, k) => { const o = byN.get(k + 1); if (o && typeof o.action === "boolean") { applyScope(r, o.action, o.reason); done++; } });
   return done;
+}
+
+// Second look: an entry is hidden only if a second, closer check agrees it is not
+// an action. Smaller groups, and the question is framed to FIND a real action.
+const SECOND_BATCH = 10;
+async function secondLookBatch(recs) {
+  const list = recs.map((r, k) => `${k + 1}. ${oneLine(r.title)} — ${oneLine(r.sum || "").slice(0, 400)}`).join("\n");
+  const prompt = `You double-check a non-partisan record of Canadian federal government actions. Each entry below was flagged as possibly NOT a government action. Your job is to catch real actions that were flagged by mistake.
+An entry IS a real action if it records the Government of Canada (or a federal department or agency) deciding, funding, investing, appointing, agreeing to, signing, launching, releasing a strategy, plan, policy or guidelines, changing a rule or program, imposing sanctions or tariffs, or stating an official position on an event or issue.
+An entry is NOT an action if all it does is: announce that something WILL BE announced at an upcoming event; describe a meeting, call, visit, speech or event appearance with no decision; mark a holiday, observance or anniversary; express condolences or hold a ceremony; report routine operations (prison incidents, seizures, individual court cases, closures, travel tips); or release an annual report, study or statistics.
+When unsure, answer true.
+Return ONLY a JSON array, no markdown, one object per entry, in order: [{"n": 1, "action": true}, ...]
+
+Entries:
+${list}`;
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: MODEL, max_tokens: 40 + 25 * recs.length, messages: [{ role: "user", content: prompt }] })
+    });
+    if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
+      const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    break;
+  }
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+  const arr = JSON.parse(text.replace(/```json|```/g, "").trim());
+  if (!Array.isArray(arr)) throw new Error("not a list");
+  const byN = new Map(arr.map((o) => [Number(o.n), o]));
+  let done = 0, rescued = 0;
+  recs.forEach((r, k) => {
+    const o = byN.get(k + 1);
+    if (!o || typeof o.action !== "boolean") return;
+    r.second = true; done++;
+    if (o.action) { r.scope = "action"; r.rescued = true; delete r.outWhy; rescued++; }   // the two checks disagree: keep it
+  });
+  return { done, rescued };
+}
+
+// Manual corrections: scope-overrides.json lists entries to force in ("keep") or out ("hide"),
+// by their link (url) or id. Applied last, so they always win.
+async function loadOverrides() {
+  const o = await readJson("scope-overrides.json", {});
+  const norm = (a) => new Set((Array.isArray(a) ? a : []).map((x) => String(x || "").trim()).filter(Boolean));
+  return { keep: norm(o.keep), hide: norm(o.hide) };
 }
 
 /* ----------------------------------------------------------------------------
@@ -884,6 +935,17 @@ async function run() {
       catch (err) { scopeFailures++; if (scopeFailures <= 5) console.warn(`  action test failed for a batch: ${err.message}`); }
     });
     if (todo.length) console.log(`  action test: ${checked} of ${todo.length} entries checked this run`);
+
+    // 4) second look at everything the first check left out (bills and regulations never get here)
+    const flagged = [...fresh, ...(existing.items || [])].filter((r) => r.kind === "official" && r.scope === "out" && !r.second && !r.manual);
+    const groups = [];
+    for (let k = 0; k < flagged.length; k += SECOND_BATCH) groups.push(flagged.slice(k, k + SECOND_BATCH));
+    let looked = 0, rescuedNow = 0;
+    await mapLimit(groups, 2, async (g) => {
+      try { const r = await secondLookBatch(g); looked += r.done; rescuedNow += r.rescued; }
+      catch (err) { scopeFailures++; if (scopeFailures <= 5) console.warn(`  second look failed for a group: ${err.message}`); }
+    });
+    if (flagged.length) console.log(`  second look: ${looked} of ${flagged.length} flagged entries re-checked, ${rescuedNow} brought back as actions`);
   }
 
   const custom = await loadCustom();
@@ -898,6 +960,20 @@ async function run() {
   const trimmed = Math.max(0, merged.length - MAX_ITEMS);
   const items = merged.slice(0, MAX_ITEMS);
   for (const it of items) { it.src = withAcronym(it.src); if (!it.lang) it.lang = "en"; }   // backfill acronyms + language onto older entries
+  {
+    const ov = await loadOverrides();
+    let forced = 0;
+    for (const it of items) {
+      if (it.kind !== "official") continue;
+      if (ov.keep.has(it.url) || ov.keep.has(it.id)) { if (it.scope !== "action") forced++; it.scope = "action"; it.manual = "keep"; delete it.outWhy; }
+      else if (ov.hide.has(it.url) || ov.hide.has(it.id)) { if (it.scope !== "out") forced++; it.scope = "out"; it.outWhy = "manual"; it.manual = "hide"; }
+      else if (it.manual) {   // taken off the list: back to the automatic checks on the next run
+        delete it.manual;
+        if (it.outWhy === "manual") { it.outWhy = "other"; delete it.second; }
+      }
+    }
+    if (ov.keep.size || ov.hide.size) console.log(`  manual corrections: ${ov.keep.size} keep, ${ov.hide.size} hide (${forced} changed this run)`);
+  }
 
   const w = await writeOutputs(items);
   console.log(`Wrote ${w.total} items (data.json) + newest ${w.recent} (recent.json) — ${fresh.length} new this run.`);
@@ -906,7 +982,9 @@ async function run() {
     const out = off.filter((i) => i.scope === "out");
     const why = {}; for (const i of out) why[i.outWhy || "other"] = (why[i.outWhy || "other"] || 0) + 1;
     const unchecked = off.filter((i) => needsScope(i)).length;
-    console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${unchecked} not yet checked`);
+    const waiting = out.filter((i) => !i.second && !i.manual).length;
+    const rescuedAll = off.filter((i) => i.rescued).length;
+    console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${rescuedAll} brought back by the second look, ${unchecked} not yet checked, ${waiting} waiting for a second look`);
   }
 
   // ---- health check: turn the run red (→ email alert) on real trouble ----
