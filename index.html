@@ -195,7 +195,6 @@
   @media (max-width:620px){
     .nav{flex-direction:column;align-items:flex-start;gap:14px;padding-top:20px}
     .nav-links{display:flex;gap:16px;flex-wrap:wrap;align-items:center;width:100%;justify-content:flex-start}
-    .nav-links > span[data-i18n]{display:none}
     .wrap{padding:0 16px}
     .grid{grid-template-columns:1fr}
     .search{flex:1 1 100%}
@@ -222,6 +221,23 @@
   .ahead-list{list-style:none;margin:4px 0 16px;padding:0;display:grid;gap:10px}
   .ahead-list li{border:1px solid var(--line);border-left:2px solid var(--violet);border-radius:10px;padding:10px 14px;background:var(--glass);color:#c7cadb;font-size:14.5px;line-height:1.55}
   .ahead-list li b{color:var(--ink);font-weight:650}
+  /* ---- record / categories / sources panels ---- */
+  dialog.panel-modal{border:none;padding:0;background:transparent;max-width:640px;width:92vw;max-height:90vh;color:var(--ink)}
+  dialog.panel-modal::backdrop{background:rgba(4,5,12,.66);backdrop-filter:blur(6px)}
+  .panel-list{list-style:none;margin:4px 0 16px;padding:0;display:grid;gap:10px}
+  .panel-list li{border:1px solid var(--line);border-left:2px solid var(--cyan);border-radius:10px;padding:10px 14px;background:var(--glass);color:#c7cadb;font-size:14.5px;line-height:1.55}
+  .panel-list li b{color:var(--ink);font-weight:650}
+  .about-panel h3.panel-h{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:600;margin:18px 0 8px}
+  .cat-list{list-style:none;margin:6px 0 4px;padding:0;display:grid;gap:8px}
+  .cat-item{display:flex;gap:11px;align-items:flex-start;width:100%;text-align:left;cursor:pointer;font-family:var(--sans);
+    border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:var(--glass);color:#c7cadb;font-size:14.5px;line-height:1.5}
+  .cat-item:hover{border-color:var(--line-strong);background:rgba(255,255,255,.05)}
+  .cat-item .cd{flex:none;width:9px;height:9px;border-radius:50%;margin-top:6px}
+  .cat-item b{color:var(--ink);font-weight:650}
+  .cat-item b::after{content:":"}
+  html[lang="fr"] .cat-item b::after{content:"\00a0:"}
+  button.link-btn{font:inherit;color:var(--cyan);background:none;border:none;padding:0;cursor:pointer;border-bottom:1px solid rgba(95,208,255,.35)}
+  button.link-btn:hover{border-bottom-color:var(--cyan)}
   /* ---- contact ---- */
   .contact-line{margin:14px 0 0;color:var(--muted);font-size:13.5px;line-height:1.6}
   a.contact-link{color:var(--cyan);text-decoration:none;border-bottom:1px solid rgba(95,208,255,.35);white-space:nowrap}
@@ -232,11 +248,11 @@
   <nav class="nav">
     <div class="brand"><span class="mark"></span> DOSSIER</div>
     <div class="nav-links">
-      <span data-i18n="navRecord">The record</span>
-      <span data-i18n="navCategories">Categories</span>
-      <span data-i18n="navSources">Sources</span>
-      <button id="aheadBtn" class="nav-ahead"><span class="pulse" aria-hidden="true"></span><span data-i18n="navAhead">What&rsquo;s ahead</span><span class="v2">2.0</span></button>
-      <button id="aboutBtn" data-i18n="navAbout">About</button>
+      <button type="button" data-open="recordModal" data-i18n="navRecord">The record</button>
+      <button type="button" data-open="catsModal" data-i18n="navCategories">Categories</button>
+      <button type="button" data-open="sourcesModal" data-i18n="navSources">Sources</button>
+      <button type="button" id="aheadBtn" class="nav-ahead" data-open="aheadModal"><span class="pulse" aria-hidden="true"></span><span data-i18n="navAhead">What&rsquo;s ahead</span><span class="v2">2.0</span></button>
+      <button type="button" id="aboutBtn" data-open="aboutModal" data-i18n="navAbout">About</button>
       <a class="kofi-link nav-support" href="#" target="_blank" rel="noopener"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-10-9.3C.4 8.4 1.9 5 5.2 5c2 0 3.3 1.2 3.8 2 .5-.8 1.8-2 3.8-2 3.3 0 4.8 3.4 3.2 6.7C19.5 16.4 12 21 12 21z"/></svg><span data-i18n="support">Support Dossier</span></a>
       <span class="lang-toggle" role="group" aria-label="Language"><span data-l="en">EN</span><span data-l="fr">FR</span></span>
     </div>
@@ -270,7 +286,7 @@
   <div style="text-align:center"><button id="loadMore" class="load-more" hidden></button></div>
 
   <footer>
-    <p class="meth" data-i18n-html="footMethod"><b>How this works.</b> Dossier draws on the official record, in English and French: the news releases and statements that federal departments and agencies publish on Canada.ca, the key milestones of government bills in Parliament, from introduction to Royal Assent, and the regulations and orders in council published in Part II of the Canada Gazette. Each one is summarized in plain language by AI and linked to the original, so the source is always one click away. A thin layer of journalism appears as headline + short excerpt + a link out to the original, never the full article. Items are logged as <b>actions</b>, not as promises kept or broken, and categorized by policy area. Neutrality lives in the wording: summaries describe what was done, not whether it was good.</p>
+    <p class="meth" data-i18n-html="footMethod"><b>How this works.</b> Every entry comes from the official record, is summarized in plain language and links to its source. <button type="button" class="link-btn" data-open="recordModal">See how the record is made &rarr;</button></p>
 
     <div class="support">
       <div class="support-text">
@@ -288,7 +304,7 @@
   </footer>
 </div>
 
-<dialog id="aboutModal">
+<dialog id="aboutModal" class="panel-modal">
   <div class="about-wrap">
     <button class="about-close" id="aboutClose" aria-label="Close">×</button>
     <div class="about-panel">
@@ -296,17 +312,16 @@
       <h2 data-i18n="aboutH2">A record, so you don&rsquo;t have to remember.</h2>
       <div data-i18n-html="aboutBody">
         <p class="lead">We carry a feeling about a government long after we&rsquo;ve forgotten what built it. Decisions and headlines arrive every single day; the impression settles in, but the specifics slip away. By the time it matters most &mdash; the next time you vote &mdash; you remember the mood, not the record.</p>
-        <p>Dossier is a data keeper. It gathers, in one place and in plain language, the actual moves a government makes &mdash; the bills, regulations, appointments, spending and announcements &mdash; each one filed by topic and linked to its source, so you can look back at the evidence instead of relying on memory.</p>
-        <p>Because democracy isn&rsquo;t only choosing a party and then stepping back to let them lead. It&rsquo;s watching what they do in between &mdash; steadily, on the record &mdash; so that the next choice you make is a genuinely informed one.</p>
+        <p>Dossier is a data keeper. It gathers, in one place and in plain language, the actual moves a government makes: the bills, regulations, appointments, spending and announcements. Each one is filed by topic and linked to its source, so you can look back at the evidence instead of relying on memory.</p>
+        <p>Because democracy isn&rsquo;t only choosing a party and then stepping back to let them lead. It&rsquo;s watching what they do in between, steadily and on the record, so that the next choice you make is a genuinely informed one.</p>
         <p>Life is full, and the demands on your attention are real. No one has time to track every decision. This is meant to carry that weight for you: a tool to help you gauge, not a test of what you can recall.</p>
       </div>
       <p class="contact-line"><span data-i18n="contactAbout">Questions, corrections or tips:</span> <a class="contact-link" data-u="contact" data-d="thedossier.ca"></a></p>
-      <p class="sign" data-i18n="aboutSign">It takes no side. It keeps the record.</p>
     </div>
   </div>
 </dialog>
 
-<dialog id="aheadModal">
+<dialog id="aheadModal" class="panel-modal">
   <div class="about-wrap">
     <button class="about-close" id="aheadClose" aria-label="Close">×</button>
     <div class="about-panel ahead-panel">
@@ -314,6 +329,40 @@
       <h2 data-i18n-html="aheadH2">From the record <span class="grad">to the big picture.</span></h2>
       <div data-i18n-html="aheadBody"></div>
       <p class="sign" data-i18n="aheadSign">Same record. A wider lens.</p>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="recordModal" class="panel-modal">
+  <div class="about-wrap">
+    <button type="button" class="about-close" aria-label="Close">×</button>
+    <div class="about-panel">
+      <div class="kicker" data-i18n="recordKicker">How the record is made</div>
+      <h2 data-i18n="recordH2">What goes in, and how.</h2>
+      <div data-i18n-html="recordBody"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="catsModal" class="panel-modal">
+  <div class="about-wrap">
+    <button type="button" class="about-close" aria-label="Close">×</button>
+    <div class="about-panel">
+      <div class="kicker" data-i18n="catsKicker">Policy areas</div>
+      <h2 id="catsH2">Policy areas</h2>
+      <p data-i18n="catsIntro">Every entry is filed under the single policy area it fits best. Select an area to see its entries.</p>
+      <ul class="cat-list" id="catsList"></ul>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="sourcesModal" class="panel-modal">
+  <div class="about-wrap">
+    <button type="button" class="about-close" aria-label="Close">×</button>
+    <div class="about-panel">
+      <div class="kicker" data-i18n="sourcesKicker">Where it comes from</div>
+      <h2 data-i18n="sourcesH2">Every entry links back to its source.</h2>
+      <div data-i18n-html="sourcesBody"></div>
     </div>
   </div>
 </dialog>

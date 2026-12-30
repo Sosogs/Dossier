@@ -78,6 +78,10 @@ const FEEDS = [
   // ===== OFFICIAL RECORD — the spine (English + French) =====
   { src: "Government of Canada",   url: GC_ALL("en"), kind: "official", type: "Announcement", lang: "en" },
   { src: "Gouvernement du Canada", url: GC_ALL("fr"), kind: "official", type: "Announcement", lang: "fr" },
+  // The Prime Minister's Office publishes on pm.gc.ca, not Canada.ca, so the
+  // government-wide feed above never carries its releases, statements and readouts.
+  { src: "Prime Minister of Canada",   url: "https://pm.gc.ca/en/news.rss",      kind: "official", type: "Announcement", lang: "en" },
+  { src: "Premier ministre du Canada", url: "https://pm.gc.ca/fr/nouvelles.rss", kind: "official", type: "Announcement", lang: "fr" },
   ...DEPTS.flatMap((d) => [
     { src: d.en, url: GC(d.code, "en"), kind: "official", type: d.type, lang: "en" },
     { src: d.fr, url: GC(d.code, "fr"), kind: "official", type: d.type, lang: "fr" }
@@ -657,7 +661,7 @@ async function writeOutputs(items) {
   const tot = { en: { a: 0, s: new Set() }, fr: { a: 0, s: new Set() } };
   for (const it of items) {
     const L = it.lang === "fr" ? "fr" : "en";
-    tot[L].a++;
+    if (it.kind === "official") tot[L].a++;   // "Actions logged" counts government actions only, not news articles
     if (it.src) tot[L].s.add(it.src);
   }
   const totals = { en: { actions: tot.en.a, sources: tot.en.s.size }, fr: { actions: tot.fr.a, sources: tot.fr.s.size } };
