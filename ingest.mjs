@@ -169,6 +169,69 @@ const matchType = (v) =>
   TYPES.find((t) => t.toLowerCase() === String(v || "").toLowerCase()) || null;
 
 /* ----------------------------------------------------------------------------
+ * 4b. WHAT COUNTS AS AN ACTION — the published test (see "The record" panel).
+ *     Entries that fail it are kept in data.json with scope:"out" but hidden
+ *     from the site and left out of the action count. Bills and regulations
+ *     always count. Change the wording here and on the site together.
+ * --------------------------------------------------------------------------*/
+const ACTION_TEST = `An ACTION is something the Government of Canada decides, changes, funds, enacts, appoints, negotiates or launches, or a formal government position on an event or issue (this includes statements on international events, sanctions, and joint statements with other countries).
+It is NOT an action if that is all the item does:
+- observance: holiday or religious greetings, heritage months, awareness or commemorative days, anniversaries, celebrations;
+- ceremony: condolences, tributes, memorials, state funerals, illuminations of landmarks, ceremonies;
+- advisory: notice of an upcoming announcement, visit, trip, event or media availability;
+- courtesy: readout of a meeting or call that records no decision, agreement or commitment;
+- attendance: attending or speaking at an event without announcing anything new.
+If an item marks an occasion AND announces funding, a decision, an agreement or a commitment, it IS an action. When unsure, treat it as an action.`;
+const OUT_REASONS = ["observance", "ceremony", "advisory", "courtesy", "attendance"];
+const alwaysAction = (rec) => rec.record === "bill" || rec.record === "regulation";
+const needsScope = (rec) => rec.kind === "official" && !rec.scope;
+function applyScope(rec, isAction, reason) {
+  if (alwaysAction(rec) || isAction !== false) { rec.scope = "action"; delete rec.outWhy; return; }
+  rec.scope = "out";
+  rec.outWhy = OUT_REASONS.includes(String(reason)) ? String(reason) : "other";
+}
+
+// One call judges up to SCOPE_BATCH existing entries against the test.
+const SCOPE_BATCH = 20;
+async function classifyBatch(recs) {
+  const list = recs.map((r, k) => `${k + 1}. ${oneLine(r.title)} — ${oneLine(r.sum || "").slice(0, 300)}`).join("\n");
+  const prompt = `You sort entries in a non-partisan record of Canadian federal government actions.
+${ACTION_TEST}
+
+For each numbered entry below (some are in French), decide whether it is an action.
+Return ONLY a JSON array, no markdown, one object per entry, in order:
+[{"n": 1, "action": true, "reason": ""}, ...]
+"reason" is "" for actions, otherwise exactly one of: ${OUT_REASONS.join(", ")}.
+
+Entries:
+${list}`;
+  // Paced for the API's per-minute limits: on "slow down" (429) or "overloaded" (529), wait and retry.
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: MODEL, max_tokens: 60 + 40 * recs.length, messages: [{ role: "user", content: prompt }] })
+    });
+    if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
+      const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    break;
+  }
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+  const arr = JSON.parse(text.replace(/```json|```/g, "").trim());
+  if (!Array.isArray(arr)) throw new Error("not a list");
+  const byN = new Map(arr.map((o) => [Number(o.n), o]));
+  let done = 0;
+  recs.forEach((r, k) => { const o = byN.get(k + 1); if (o && typeof o.action === "boolean") { applyScope(r, o.action, o.reason); done++; } });
+  return done;
+}
+
+/* ----------------------------------------------------------------------------
  * 5. PLAIN-LANGUAGE ENRICHMENT (the "desk", server-side)
  *    Same job as the prototype's desk, but here it runs automatically over every
  *    pulled OFFICIAL item, using YOUR key (never exposed to the browser).
@@ -181,6 +244,9 @@ Return ONLY a JSON object, no markdown, with exactly these keys:
 "summary": 1-2 plain sentences in ${language} a non-expert understands. Neutral. No opinion, praise, or criticism.
 "category": exactly one of these English labels (do not translate): ${CATEGORIES.join(", ")}.
 "type": exactly one of these English labels (do not translate): ${TYPES.join(", ")}.
+"is_action": true or false, using this test:
+${ACTION_TEST}
+"not_action_reason": "" if is_action is true, otherwise exactly one of: ${OUT_REASONS.join(", ")}.
 
 Text:
 """${rawText}"""`;
@@ -657,11 +723,11 @@ async function pullFresh(seen) {
 async function writeOutputs(items) {
   const gen = new Date().toISOString();
   await writeFile(ARCHIVE_FILE, JSON.stringify({ generatedAt: gen, count: items.length, categories: CATEGORIES, types: TYPES, items }));
-  const recent = items.slice(0, RECENT_N);  // items are already sorted newest-first
+  const recent = items.filter((i) => i.scope !== "out").slice(0, RECENT_N);  // newest-first; hidden non-actions stay only in data.json
   const tot = { en: { a: 0, s: new Set() }, fr: { a: 0, s: new Set() } };
   for (const it of items) {
     const L = it.lang === "fr" ? "fr" : "en";
-    if (it.kind === "official") tot[L].a++;   // "Actions logged" counts government actions only, not news articles
+    if (it.kind === "official" && it.scope !== "out") tot[L].a++;   // "Actions logged": government actions only, not news or hidden non-actions
     if (it.src) tot[L].s.add(it.src);
   }
   const totals = { en: { actions: tot.en.a, sources: tot.en.s.size }, fr: { actions: tot.fr.a, sources: tot.fr.s.size } };
@@ -760,7 +826,7 @@ async function run() {
   const { fresh, feedsOk, feedsTotal } = await pullFresh(seen);
 
   const AI_MAX = 1000;                  // raised so the archive summaries catch up quickly
-  let aiCount = 0, enrichFailures = 0;
+  let aiCount = 0, enrichFailures = 0, scopeFailures = 0;
   if (USE_AI) {
     // 1) enrich this run's new official items
     for (const rec of fresh) {
@@ -772,6 +838,7 @@ async function run() {
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
         if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
+        if (typeof e.is_action === "boolean") applyScope(rec, e.is_action, e.not_action_reason);
         rec.ai = true; delete rec.raw;
         aiCount++;
       } catch (err) {
@@ -790,6 +857,7 @@ async function run() {
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
         if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
+        if (typeof e.is_action === "boolean") applyScope(rec, e.is_action, e.not_action_reason);
         rec.ai = true; delete rec.raw;
         aiCount++; healed++;
       } catch (err) {
@@ -797,6 +865,20 @@ async function run() {
       }
     }
     if (healed) console.log(`  backfilled ${healed} older official entr${healed === 1 ? "y" : "ies"}`);
+
+    // 3) the action test for every official entry not yet checked (the whole
+    //    archive on the first run, then only stragglers). Batched to keep cost low.
+    const pool = [...fresh, ...(existing.items || [])].filter(needsScope);
+    for (const r of pool) if (alwaysAction(r)) applyScope(r, true);
+    const todo = pool.filter((r) => !r.scope && r.ai);
+    const batches = [];
+    for (let k = 0; k < todo.length; k += SCOPE_BATCH) batches.push(todo.slice(k, k + SCOPE_BATCH));
+    let checked = 0;
+    await mapLimit(batches, 2, async (b) => {
+      try { const n = await classifyBatch(b); checked += n; }
+      catch (err) { scopeFailures++; if (scopeFailures <= 5) console.warn(`  action test failed for a batch: ${err.message}`); }
+    });
+    if (todo.length) console.log(`  action test: ${checked} of ${todo.length} entries checked this run`);
   }
 
   const custom = await loadCustom();
@@ -814,6 +896,13 @@ async function run() {
 
   const w = await writeOutputs(items);
   console.log(`Wrote ${w.total} items (data.json) + newest ${w.recent} (recent.json) — ${fresh.length} new this run.`);
+  {
+    const off = items.filter((i) => i.kind === "official");
+    const out = off.filter((i) => i.scope === "out");
+    const why = {}; for (const i of out) why[i.outWhy || "other"] = (why[i.outWhy || "other"] || 0) + 1;
+    const unchecked = off.filter((i) => !i.scope).length;
+    console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${unchecked} not yet checked`);
+  }
 
   // ---- health check: turn the run red (→ email alert) on real trouble ----
   if (!TEST) {
@@ -822,6 +911,7 @@ async function run() {
     if (feedsOk === 0 && feedsTotal > 0) problems.push("no feeds returned any items (possible outage)");
     if (!USE_AI && !NO_AI && backlog > 0) problems.push("AI is off but summaries are pending — is the API key set?");
     if (enrichFailures > 25) problems.push(`${enrichFailures} summaries failed this run (API problem?)`);
+    if (scopeFailures > 20) problems.push(`the action test failed for ${scopeFailures} batches this run (API problem?)`);
     if (trimmed > 0) problems.push(`${trimmed} oldest entries were dropped by the ${MAX_ITEMS}-item ceiling — raise MAX_ITEMS`);
     problems.push(...FORMAL_WARNINGS);
     if (w.mb > SIZE_ALERT_MB) problems.push(`data.json is ${w.mb.toFixed(1)} MB — nearing the 25 MiB hosting limit; time to split the archive by year`);
