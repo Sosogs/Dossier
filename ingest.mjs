@@ -36,12 +36,18 @@ function loadTaxonomy() {
     const c = JSON.parse(readFileSync("categories.json", "utf8"));
     const cats = Array.isArray(c.categories) && c.categories.length ? c.categories.map(labelOf).filter(Boolean) : DEFAULT_CATEGORIES;
     const typs = Array.isArray(c.types) && c.types.length ? c.types.map(labelOf).filter(Boolean) : DEFAULT_TYPES;
-    return { categories: cats, types: typs };
+    const defs = {};
+    for (const x of (Array.isArray(c.categories) ? c.categories : [])) if (x && x.en && x.def && x.def.en) defs[x.en] = x.def.en;
+    return { categories: cats, types: typs, defs };
   } catch {
-    return { categories: DEFAULT_CATEGORIES, types: DEFAULT_TYPES };
+    return { categories: DEFAULT_CATEGORIES, types: DEFAULT_TYPES, defs: {} };
   }
 }
-const { categories: CATEGORIES, types: TYPES } = loadTaxonomy();
+const { categories: CATEGORIES, types: TYPES, defs: CATEGORY_DEFS } = loadTaxonomy();
+// The same definitions readers see in the Categories panel, given to the AI when it files entries.
+const CATEGORY_GUIDE = CATEGORIES.map((c) => `- ${c}${CATEGORY_DEFS[c] ? ": " + CATEGORY_DEFS[c] : ""}`).join("\n");
+// Raise CAT_VERSION when categories or their definitions change: every visible official entry is then re-filed once.
+const CAT_VERSION = 2;
 
 /* ----------------------------------------------------------------------------
  * 2. SOURCES — each feed declares where it goes in the schema.
@@ -153,7 +159,9 @@ const KEYWORDS = {
   "Culture & heritage": ["culture", "heritage", "arts", "broadcaster", "museum", "language"],
   "Wildlife": ["wildlife", "species", "habitat", "fisheries", "conservation"],
   "Animal welfare": ["animal", "livestock", "cruelty", "humane"],
-  "Intergovernmental affairs": ["provinces", "premier", "first ministers", "federal-provincial"]
+  "Intergovernmental affairs": ["provinces", "premier", "first ministers", "federal-provincial"],
+  "Immigration & citizenship": ["immigra", "refugee", "asylum", "citizenship", "permanent resident", "temporary resident", "work permit", "study permit", "visa", "newcomer"],
+  "Agriculture & agri-food": ["agricultur", "farmer", "agri-food", "agrifood", "canola", "dairy", "crop", "food inspection"]
 };
 function guessCategory(text) {
   const t = (text || "").toLowerCase();
@@ -311,6 +319,50 @@ ${list}`;
   return { done, rescued };
 }
 
+// Re-filing: puts existing entries into the right policy area using the published definitions.
+const REFILE_BATCH = 20;
+async function refileBatch(recs) {
+  const list = recs.map((r, k) => `${k + 1}. ${oneLine(r.title)} — ${oneLine(r.sum || "").slice(0, 300)}`).join("\n");
+  const prompt = `You file entries in a non-partisan public record of Canadian federal government actions. Put each entry under the single policy area it fits best, using these definitions (some entries are in French):
+${CATEGORY_GUIDE}
+
+Return ONLY a JSON array, no markdown, one object per entry, in order: [{"n": 1, "category": "Economy"}, ...]
+"category" must be exactly one of the English labels above.
+
+Entries:
+${list}`;
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: MODEL, max_tokens: 200 + 40 * recs.length, messages: [{ role: "user", content: prompt }] })
+    });
+    if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
+      const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    break;
+  }
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+  const arr = parseModelJson(text, "[");
+  if (!Array.isArray(arr)) throw new Error("not a list");
+  const byN = new Map(arr.map((o) => [Number(o.n), o]));
+  let done = 0, moved = 0;
+  recs.forEach((r, k) => {
+    const o = byN.get(k + 1);
+    if (!o) return;                                   // no answer for this entry: try again next run
+    const cat = matchCategory(o.category) || matchCategory(r.cat);
+    if (!cat) return;
+    if (cat !== r.cat) moved++;
+    r.cat = cat; r.catV = CAT_VERSION; done++;        // an unknown label keeps the current area, so it isn't retried forever
+  });
+  return { done, moved };
+}
+
 // Manual corrections: scope-overrides.json lists entries to force in ("keep") or out ("hide"),
 // by their link (url) or id. Applied last, so they always win.
 async function loadOverrides() {
@@ -330,7 +382,8 @@ async function enrich(rawText, lang = "en") {
 Return ONLY a JSON object, no markdown, with exactly these keys:
 "headline": plain-language headline in ${language}, max 12 words, neutral, describing the ACTION (not whether it is good).
 "summary": 1-2 plain sentences in ${language} a non-expert understands. Neutral. No opinion, praise, or criticism.
-"category": exactly one of these English labels (do not translate): ${CATEGORIES.join(", ")}.
+"category": exactly one of these English labels (do not translate), chosen with these definitions:
+${CATEGORY_GUIDE}
 "type": exactly one of these English labels (do not translate): ${TYPES.join(", ")}.
 "is_action": true or false, using this test:
 ${ACTION_TEST}
@@ -924,7 +977,7 @@ async function run() {
   const { fresh, feedsOk, feedsTotal } = await pullFresh(seen);
 
   const AI_MAX = 1000;                  // raised so the archive summaries catch up quickly
-  let aiCount = 0, enrichFailures = 0, scopeFailures = 0;
+  let aiCount = 0, enrichFailures = 0, scopeFailures = 0, refileFailures = 0;
   if (USE_AI) {
     // 1) enrich this run's new official items
     for (const rec of fresh) {
@@ -935,6 +988,7 @@ async function run() {
         if (!rec.fixedTitle) rec.title = e.headline || rec.title;
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
+        if (matchCategory(e.category)) rec.catV = CAT_VERSION;
         if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
         if (typeof e.is_action === "boolean") applyScope(rec, e.is_action, e.not_action_reason);
         rec.ai = true; delete rec.raw;
@@ -954,6 +1008,7 @@ async function run() {
         if (!rec.fixedTitle) rec.title = e.headline || rec.title;
         rec.sum = e.summary || rec.sum;
         rec.cat = matchCategory(e.category) || rec.cat;
+        if (matchCategory(e.category)) rec.catV = CAT_VERSION;
         if (!rec.fixedType) rec.type = matchType(e.type) || rec.type;
         if (typeof e.is_action === "boolean") applyScope(rec, e.is_action, e.not_action_reason);
         rec.ai = true; delete rec.raw;
@@ -988,6 +1043,17 @@ async function run() {
       catch (err) { scopeFailures++; if (scopeFailures <= 5) console.warn(`  second look failed for a group: ${err.message}`); }
     });
     if (flagged.length) console.log(`  second look: ${looked} of ${flagged.length} flagged entries re-checked, ${rescuedNow} brought back as actions`);
+
+    // 5) re-file visible official entries into the current policy areas (once per CAT_VERSION)
+    const refile = [...fresh, ...(existing.items || [])].filter((r) => r.kind === "official" && r.scope !== "out" && r.ai && (r.catV || 1) < CAT_VERSION);
+    const rgroups = [];
+    for (let k = 0; k < refile.length; k += REFILE_BATCH) rgroups.push(refile.slice(k, k + REFILE_BATCH));
+    let refiled = 0, moved = 0;
+    await mapLimit(rgroups, 2, async (g) => {
+      try { const r = await refileBatch(g); refiled += r.done; moved += r.moved; }
+      catch (err) { refileFailures++; if (refileFailures <= 5) console.warn(`  re-filing failed for a group: ${err.message}`); }
+    });
+    if (refile.length) console.log(`  re-filing: ${refiled} of ${refile.length} entries filed under the current policy areas, ${moved} moved to a different area`);
   }
 
   const custom = await loadCustom();
@@ -1026,6 +1092,10 @@ async function run() {
     const unchecked = off.filter((i) => needsScope(i)).length;
     const waiting = off.filter((i) => !i.manual && (i.scope === "out" || i.rescued) && i.second !== SECOND_VERSION && !alwaysAction(i)).length;
     const rescuedAll = off.filter((i) => i.rescued).length;
+    const vis = off.filter((i) => i.scope !== "out");
+    const pendingFile = vis.filter((i) => i.ai && (i.catV || 1) < CAT_VERSION).length;
+    const per = {}; for (const i of vis) if ((i.lang || "en") === "en") per[i.cat] = (per[i.cat] || 0) + 1;
+    console.log(`Policy areas (English actions): ${CATEGORIES.map((c) => `${c} ${per[c] || 0}`).join(", ")}; ${pendingFile} entries still to re-file`);
     console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${rescuedAll} brought back by the second look, ${unchecked} not yet checked, ${waiting} waiting for a second look`);
   }
 
@@ -1037,6 +1107,7 @@ async function run() {
     if (!USE_AI && !NO_AI && backlog > 0) problems.push("AI is off but summaries are pending — is the API key set?");
     if (enrichFailures > 25) problems.push(`${enrichFailures} summaries failed this run (API problem?)`);
     if (scopeFailures > 20) problems.push(`the action test failed for ${scopeFailures} batches this run (API problem?)`);
+    if (refileFailures > 20) problems.push(`re-filing failed for ${refileFailures} batches this run (API problem?)`);
     if (trimmed > 0) problems.push(`${trimmed} oldest entries were dropped by the ${MAX_ITEMS}-item ceiling — raise MAX_ITEMS`);
     problems.push(...FORMAL_WARNINGS);
     if (w.mb > SIZE_ALERT_MB) problems.push(`data.json is ${w.mb.toFixed(1)} MB — nearing the 25 MiB hosting limit; time to split the archive by year`);

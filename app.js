@@ -77,19 +77,19 @@ const T = {
   }
 };
 
-/* ===== what each policy area covers (shown in the Categories panel; keyed by the English label) ===== */
+/* ===== what each policy area covers: categories.json is the source; this is only a fallback ===== */
 const CAT_DEFS = {
   "Economy": { en: "trade, tariffs, jobs and the labour market, and support for businesses and workers.", fr: "commerce, tarifs douaniers, emploi et marché du travail, et soutien aux entreprises et aux travailleurs." },
   "Finance": { en: "the federal budget, taxes, public spending and debt, and the financial system.", fr: "budget fédéral, impôts, dépenses publiques et dette, et système financier." },
   "Foreign affairs": { en: "diplomacy, international agreements, sanctions, development assistance and Canada’s relations abroad.", fr: "diplomatie, accords internationaux, sanctions, aide au développement et relations du Canada à l’étranger." },
-  "National defence": { en: "the Canadian Armed Forces, military operations and procurement, and Canada’s defence alliances.", fr: "Forces armées canadiennes, opérations et approvisionnement militaires, et alliances de défense du Canada." },
+  "National defence": { en: "the Canadian Armed Forces and veterans, military operations and procurement, and Canada’s defence alliances.", fr: "Forces armées canadiennes et anciens combattants, opérations et approvisionnement militaires, et alliances de défense du Canada." },
   "Public safety": { en: "policing, border security, emergency management, national security and corrections.", fr: "services de police, sécurité frontalière, gestion des urgences, sécurité nationale et services correctionnels." },
   "Justice": { en: "criminal and civil law, the courts, judicial appointments and human rights.", fr: "droit criminel et civil, tribunaux, nominations à la magistrature et droits de la personne." },
   "Healthcare": { en: "health care, public health, drug and dental coverage, and medical research.", fr: "soins de santé, santé publique, assurance médicaments et soins dentaires, et recherche médicale." },
   "Housing": { en: "home building, affordability, rental housing and homelessness.", fr: "construction résidentielle, abordabilité, logement locatif et itinérance." },
   "Infrastructure": { en: "public investment in roads, bridges, water systems, broadband and community facilities.", fr: "investissements publics dans les routes, les ponts, les réseaux d’eau, l’Internet haute vitesse et les installations communautaires." },
   "Transportation": { en: "air, rail, road and marine transport, ports and transportation safety.", fr: "transport aérien, ferroviaire, routier et maritime, ports et sécurité des transports." },
-  "Natural resources": { en: "energy, mining, forestry, critical minerals and major resource projects.", fr: "énergie, mines, forêts, minéraux critiques et grands projets de ressources." },
+  "Natural resources": { en: "energy, mining, forestry, fisheries, critical minerals and major resource projects.", fr: "énergie, mines, forêts, pêches, minéraux critiques et grands projets de ressources." },
   "Sustainable development": { en: "climate change, pollution, environmental protection and clean growth.", fr: "changements climatiques, pollution, protection de l’environnement et croissance propre." },
   "Wildlife": { en: "species at risk, habitat protection and the conservation of wild animals.", fr: "espèces en péril, protection des habitats et conservation des animaux sauvages." },
   "Animal welfare": { en: "the treatment of domestic, farmed and research animals.", fr: "traitement des animaux domestiques, d’élevage et de recherche." },
@@ -97,7 +97,9 @@ const CAT_DEFS = {
   "Intergovernmental affairs": { en: "relations and agreements between Ottawa, the provinces and territories, and municipalities.", fr: "relations et ententes entre Ottawa, les provinces et territoires, et les municipalités." },
   "Education": { en: "student financial aid, skills and apprenticeship training, and federal support for learning.", fr: "aide financière aux études, formation professionnelle et en apprentissage, et soutien fédéral à l’apprentissage." },
   "Culture & heritage": { en: "the arts, media, official languages, sport, national heritage and commemorations.", fr: "arts, médias, langues officielles, sport, patrimoine national et commémorations." },
-  "Innovation, science & industry": { en: "research, technology, telecommunications, artificial intelligence and industrial strategy.", fr: "recherche, technologie, télécommunications, intelligence artificielle et stratégie industrielle." }
+  "Innovation, science & industry": { en: "research, technology, telecommunications, artificial intelligence and industrial strategy.", fr: "recherche, technologie, télécommunications, intelligence artificielle et stratégie industrielle." },
+  "Immigration & citizenship": { en: "immigration levels and programs, permanent and temporary residence, refugees and asylum, citizenship and passports, and settlement services.", fr: "niveaux et programmes d’immigration, résidence permanente et temporaire, réfugiés et asile, citoyenneté et passeports, et services d’établissement." },
+  "Agriculture & agri-food": { en: "farmers and food producers, agri-food processing, food inspection and safety, and support for the agricultural sector.", fr: "agriculteurs et producteurs alimentaires, transformation agroalimentaire, inspection et salubrité des aliments, et soutien au secteur agricole." }
 };
 
 /* ===== taxonomy (fallback; real labels come from categories.json) ===== */
@@ -112,7 +114,8 @@ const DEFAULT_TAX = {
     {en:"Animal welfare",fr:"Bien-être animal"},{en:"Transportation",fr:"Transports"},
     {en:"Indigenous services",fr:"Services aux Autochtones"},{en:"Justice",fr:"Justice"},
     {en:"Finance",fr:"Finances"},{en:"Innovation, science & industry",fr:"Innovation, sciences et industrie"},
-    {en:"Public safety",fr:"Sécurité publique"}
+    {en:"Public safety",fr:"Sécurité publique"},{en:"Immigration & citizenship",fr:"Immigration et citoyenneté"},
+    {en:"Agriculture & agri-food",fr:"Agriculture et agroalimentaire"}
   ],
   types: [
     {en:"Bill",fr:"Projet de loi"},{en:"Regulation",fr:"Règlement"},{en:"Order in council",fr:"Décret"},
@@ -181,7 +184,7 @@ function buildCatsPanel(){
   if (!list || !h) return;
   h.textContent = String(t.catsH2 || "").replace("{n}", CATEGORIES.length);
   list.innerHTML = CATEGORIES.map(c=>{
-    const d = CAT_DEFS[c.en];
+    const d = (c.def && (c.def.en || c.def.fr)) ? c.def : CAT_DEFS[c.en];
     const def = d ? (d[LANG] || d.en) : "";
     return `<li><button type="button" class="cat-item" data-cat="${esc(c.en)}"><span class="cd" style="background:${catColor(c.en)}"></span><span class="cat-text"><b>${esc(catLabel(c.en))}</b>${def ? ` <span class="cat-def">${esc(def)}</span>` : ""}</span></button></li>`;
   }).join("");
