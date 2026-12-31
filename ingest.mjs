@@ -185,6 +185,14 @@ It is NOT an action if that is all the item does:
 - operational: routine operational notices, such as incidents, seizures or deaths in federal prisons, individual court or enforcement cases, service reminders and travel tips, festival screenings and appearances;
 - information: annual reports, studies, surveys and statistics that describe rather than decide (new guidelines, plans or strategies ARE actions).
 If an item marks an occasion AND announces funding, a decision, an agreement or a commitment, it IS an action. When unsure, treat it as an action.`;
+// Reads the JSON the model returns even if it adds text around it or wraps it in a code block.
+function parseModelJson(text, open = "[") {
+  const close = open === "[" ? "]" : "}";
+  const t = String(text || "").replace(/```json|```/g, "");
+  const a = t.indexOf(open), b = t.lastIndexOf(close);
+  if (a < 0 || b <= a) throw new Error("no JSON found in the reply");
+  return JSON.parse(t.slice(a, b + 1));
+}
 const OUT_REASONS = ["observance", "ceremony", "advisory", "courtesy", "attendance", "operational", "information"];
 // Raise SCOPE_VERSION whenever ACTION_TEST changes: every entry is then re-checked once on the next run.
 const SCOPE_VERSION = 2;
@@ -217,7 +225,7 @@ ${list}`;
     res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: MODEL, max_tokens: 60 + 40 * recs.length, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({ model: MODEL, max_tokens: 200 + 60 * recs.length, messages: [{ role: "user", content: prompt }] })
     });
     if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
       const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
@@ -229,7 +237,7 @@ ${list}`;
   if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
-  const arr = JSON.parse(text.replace(/```json|```/g, "").trim());
+  const arr = parseModelJson(text, "[");
   if (!Array.isArray(arr)) throw new Error("not a list");
   const byN = new Map(arr.map((o) => [Number(o.n), o]));
   let done = 0;
@@ -272,7 +280,7 @@ ${list}`;
     res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: REVIEW_MODEL, max_tokens: 80 + 40 * recs.length, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({ model: REVIEW_MODEL, max_tokens: 300 + 90 * recs.length, messages: [{ role: "user", content: prompt }] })
     });
     if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
       const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
@@ -284,7 +292,7 @@ ${list}`;
   if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
-  const arr = JSON.parse(text.replace(/```json|```/g, "").trim());
+  const arr = parseModelJson(text, "[");
   if (!Array.isArray(arr)) throw new Error("not a list");
   const byN = new Map(arr.map((o) => [Number(o.n), o]));
   let done = 0, rescued = 0;
@@ -341,7 +349,7 @@ Text:
         "x-api-key": process.env.ANTHROPIC_API_KEY,
         "anthropic-version": "2023-06-01"
       },
-      body: JSON.stringify({ model: MODEL, max_tokens: 400, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({ model: MODEL, max_tokens: 700, messages: [{ role: "user", content: prompt }] })
     });
     if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
       const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
@@ -353,7 +361,7 @@ Text:
   if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
-  return JSON.parse(text.replace(/```json|```/g, "").trim());
+  return parseModelJson(text, "{");
 }
 
 /* ----------------------------------------------------------------------------
