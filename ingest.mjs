@@ -107,7 +107,8 @@ const MAX_ITEMS = 60000;                   // safety ceiling only — the record
 const SIZE_ALERT_MB = 20;                  // Cloudflare Pages refuses files over 25 MiB; warn well before
 const NEWS_EXCERPT_CHARS = 220;            // keep news excerpts short by design
 const OFFICIAL_SUMMARY_CHARS = 420;
-const MODEL = process.env.MODEL || "claude-haiku-4-5-20251001";  // cheapest tier; set MODEL env to "claude-sonnet-4-6" for higher quality
+const MODEL = process.env.MODEL || "claude-sonnet-5-5";                // summaries and the first action check (careful judgment over lowest cost; about $5 a month at Dossier's volume)
+const REVIEW_MODEL = process.env.REVIEW_MODEL || "claude-sonnet-5-5";  // the second look at entries flagged as not actions (more careful)
 const NO_AI = process.argv.includes("--no-ai");
 const TEST = process.argv.includes("--test");
 const USE_AI = !NO_AI && !!process.env.ANTHROPIC_API_KEY;
@@ -236,16 +237,33 @@ ${list}`;
   return done;
 }
 
-// Second look: an entry is hidden only if a second, closer check agrees it is not
-// an action. Smaller groups, and the question is framed to FIND a real action.
+// Second look: an entry is hidden only if a more careful reviewer (REVIEW_MODEL) agrees
+// it is not an action. The reviewer must name the concrete action when it keeps one.
+// Raise SECOND_VERSION to have every flagged entry reviewed again on the next run.
+const SECOND_VERSION = 2;
 const SECOND_BATCH = 10;
 async function secondLookBatch(recs) {
   const list = recs.map((r, k) => `${k + 1}. ${oneLine(r.title)} — ${oneLine(r.sum || "").slice(0, 400)}`).join("\n");
-  const prompt = `You double-check a non-partisan record of Canadian federal government actions. Each entry below was flagged as possibly NOT a government action. Your job is to catch real actions that were flagged by mistake.
-An entry IS a real action if it records the Government of Canada (or a federal department or agency) deciding, funding, investing, appointing, agreeing to, signing, launching, releasing a strategy, plan, policy or guidelines, changing a rule or program, imposing sanctions or tariffs, or stating an official position on an event or issue.
-An entry is NOT an action if all it does is: announce that something WILL BE announced at an upcoming event; describe a meeting, call, visit, speech or event appearance with no decision; mark a holiday, observance or anniversary; express condolences or hold a ceremony; report routine operations (prison incidents, seizures, individual court cases, closures, travel tips); or release an annual report, study or statistics.
-When unsure, answer true.
-Return ONLY a JSON array, no markdown, one object per entry, in order: [{"n": 1, "action": true}, ...]
+  const prompt = `You are the final reviewer for a non-partisan public record of Canadian federal government actions. A first reviewer flagged each entry below as possibly NOT a government action. Decide each one carefully.
+
+The published rule:
+${ACTION_TEST}
+
+Count it as an action only when the entry itself reports something the federal government (the Prime Minister, a minister, a department or a federal agency) HAS done or decided: new or extended funding or investment; a new or changed benefit, program or service; an appointment to a federal post or command; an agreement or treaty signed; a strategy, plan, policy, guideline or rule released or changed; a regulatory, licensing or trade-remedy decision; sanctions or tariffs; a settlement; or an official government position on an event or issue.
+
+NOT an action, even when worded like one:
+- a notice that something WILL BE announced, presented, highlighted, launched or signed at an upcoming event, even if it names the funding or measure;
+- highlighting or showcasing measures already announced (for example budget investments);
+- meetings, calls, roundtables, visits, summits, conferences, speeches, committee testimony;
+- greetings, observances, anniversaries, congratulations, condolences, ceremonies, openings or groundbreakings of already-funded projects;
+- routine operations: lane, bridge or office closures and moves, seasonal openings or closings of services, icebreaking and rescue operations, vessel deliveries, water-level advisories, prison incidents, seizures, individual charges, convictions and fines;
+- reports, studies, surveys, statistics, annual reports, and findings of reviews or investigations;
+- films, festivals, contests, job postings and public reminders.
+
+Return ONLY a JSON array, no markdown, one object per entry, in order, like:
+[{"n": 1, "action": true, "what": "launches Canada Groceries and Essentials Benefit"}, {"n": 2, "action": false, "reason": "advisory"}]
+"what" (only when action is true): at most 8 words naming the concrete government action.
+"reason" (only when action is false): exactly one of ${OUT_REASONS.join(", ")}.
 
 Entries:
 ${list}`;
@@ -254,7 +272,7 @@ ${list}`;
     res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: MODEL, max_tokens: 40 + 25 * recs.length, messages: [{ role: "user", content: prompt }] })
+      body: JSON.stringify({ model: REVIEW_MODEL, max_tokens: 80 + 40 * recs.length, messages: [{ role: "user", content: prompt }] })
     });
     if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
       const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
@@ -273,8 +291,14 @@ ${list}`;
   recs.forEach((r, k) => {
     const o = byN.get(k + 1);
     if (!o || typeof o.action !== "boolean") return;
-    r.second = true; done++;
-    if (o.action) { r.scope = "action"; r.rescued = true; delete r.outWhy; rescued++; }   // the two checks disagree: keep it
+    r.second = SECOND_VERSION; done++;
+    const what = oneLine(o.what || "");
+    if (o.action && what) {               // the reviewer found a concrete action: keep it
+      r.scope = "action"; r.rescued = true; r.what = what.slice(0, 80); delete r.outWhy; rescued++;
+    } else {                              // both reviewers agree it is not an action
+      r.scope = "out"; delete r.rescued; delete r.what;
+      r.outWhy = OUT_REASONS.includes(String(o.reason)) ? String(o.reason) : (OUT_REASONS.includes(r.outWhy) ? r.outWhy : "other");
+    }
   });
   return { done, rescued };
 }
@@ -307,16 +331,26 @@ ${ACTION_TEST}
 Text:
 """${rawText}"""`;
 
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": process.env.ANTHROPIC_API_KEY,
-      "anthropic-version": "2023-06-01"
-    },
-    body: JSON.stringify({ model: MODEL, max_tokens: 400, messages: [{ role: "user", content: prompt }] })
-  });
-  if (!res.ok) throw new Error(`API ${res.status}: ${await res.text()}`);
+  // Paced for the API's per-minute limits: on "slow down" (429) or "overloaded" (529), wait and retry.
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": process.env.ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01"
+      },
+      body: JSON.stringify({ model: MODEL, max_tokens: 400, messages: [{ role: "user", content: prompt }] })
+    });
+    if ((res.status === 429 || res.status === 529 || res.status >= 500) && attempt < 6) {
+      const wait = Math.min(90, Number(res.headers.get("retry-after")) || 10 * attempt);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      continue;
+    }
+    break;
+  }
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
   return JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -937,7 +971,7 @@ async function run() {
     if (todo.length) console.log(`  action test: ${checked} of ${todo.length} entries checked this run`);
 
     // 4) second look at everything the first check left out (bills and regulations never get here)
-    const flagged = [...fresh, ...(existing.items || [])].filter((r) => r.kind === "official" && r.scope === "out" && !r.second && !r.manual);
+    const flagged = [...fresh, ...(existing.items || [])].filter((r) => r.kind === "official" && !r.manual && !alwaysAction(r) && (r.scope === "out" || r.rescued) && r.second !== SECOND_VERSION);
     const groups = [];
     for (let k = 0; k < flagged.length; k += SECOND_BATCH) groups.push(flagged.slice(k, k + SECOND_BATCH));
     let looked = 0, rescuedNow = 0;
@@ -969,7 +1003,7 @@ async function run() {
       else if (ov.hide.has(it.url) || ov.hide.has(it.id)) { if (it.scope !== "out") forced++; it.scope = "out"; it.outWhy = "manual"; it.manual = "hide"; }
       else if (it.manual) {   // taken off the list: back to the automatic checks on the next run
         delete it.manual;
-        if (it.outWhy === "manual") { it.outWhy = "other"; delete it.second; }
+        if (it.outWhy === "manual") { it.outWhy = "other"; delete it.second; delete it.rescued; }
       }
     }
     if (ov.keep.size || ov.hide.size) console.log(`  manual corrections: ${ov.keep.size} keep, ${ov.hide.size} hide (${forced} changed this run)`);
@@ -982,7 +1016,7 @@ async function run() {
     const out = off.filter((i) => i.scope === "out");
     const why = {}; for (const i of out) why[i.outWhy || "other"] = (why[i.outWhy || "other"] || 0) + 1;
     const unchecked = off.filter((i) => needsScope(i)).length;
-    const waiting = out.filter((i) => !i.second && !i.manual).length;
+    const waiting = off.filter((i) => !i.manual && (i.scope === "out" || i.rescued) && i.second !== SECOND_VERSION && !alwaysAction(i)).length;
     const rescuedAll = off.filter((i) => i.rescued).length;
     console.log(`Action test: ${off.length - out.length} actions, ${out.length} hidden as not actions (${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${rescuedAll} brought back by the second look, ${unchecked} not yet checked, ${waiting} waiting for a second look`);
   }
